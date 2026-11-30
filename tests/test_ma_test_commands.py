@@ -27,6 +27,8 @@ class RepeatMode(StrEnum):
 class MACommandTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.mixer = fixture.adapter.OneShotMixer()
+        self.now = 0
+        self.mixer.clock = lambda: self.now
         self.calls = []
         self.lock = asyncio.Lock()
         self.lock_owner = None
@@ -69,12 +71,14 @@ class MACommandTests(unittest.IsolatedAsyncioTestCase):
         self.queue = types.SimpleNamespace(state=State.IDLE, repeat_mode='off',
                                             autoplay_enabled=False, overlay_enabled=False,
                                             current_item=None, current_index=None, index_in_buffer=None,
-                                            corrected_elapsed_time=0, next_item=None)
+                                             corrected_elapsed_time=0, next_item=None,
+                                             elapsed_time=0, elapsed_time_last_updated=1000)
         self.data = types.SimpleNamespace(queue=self.queue, items=[], session_id=None,
                                            autoplay_override=None)
         self.player = types.SimpleNamespace(state=types.SimpleNamespace(
             type='player', active_group=None, synced_to=None, group_members=[],
-            playback_state=State.IDLE, active_source=None, volume_level=23))
+             playback_state=State.IDLE, active_source=None, volume_level=23,
+             elapsed_time=0, available=True))
         async def volume(queue, level):
             self.calls.append(('volume', level))
             self.player.state.volume_level = level
@@ -128,6 +132,8 @@ class MACommandTests(unittest.IsolatedAsyncioTestCase):
             self.queue.state = self.player.state.playback_state = State.PLAYING
             self.queue.current_item = next(i for i in self.data.items if i.queue_item_id == item)
             self.queue.corrected_elapsed_time = seek
+            self.queue.elapsed_time = self.player.state.elapsed_time = seek
+            self.queue.elapsed_time_last_updated += 1
             self.player.state.active_source = queue
         self.host._play_index = play_index
         async def stop(queue):
@@ -333,7 +339,217 @@ class MACommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['protocol'], 2)
         self.assertIn('speech_delay', result['features'])
         self.assertIn('external_command_dismissal', result['features'])
+        self.assertIn('stalled_playback_recovery', result['features'])
         self.assertFalse(self.calls)
+
+    async def zero_reports(self, run, seconds=30):
+        """Advance real command-body observations without wall-clock sleeps."""
+        status = await self.host.alarm_control('Kitchen', run, 'status')
+        for _ in range(seconds // 2):
+            self.now += 2
+            self.queue.elapsed_time_last_updated += 2
+            status = await self.host.alarm_control('Kitchen', run, 'status')
+        return status
+
+    async def test_zero_watchdog_waits_full_30_seconds_and_status_never_plays(self):
+        await self.host.alarm_start('Kitchen', 'zero', 'library://track/22')
+        before = list(self.calls)
+        self.assertNotIn('stalled', await self.zero_reports('zero', 28))
+        self.now += 1.99
+        self.queue.elapsed_time_last_updated += 1.99
+        self.assertNotIn('stalled', await self.host.alarm_control('Kitchen', 'zero', 'status'))
+        self.now += .01
+        self.queue.elapsed_time_last_updated += .01
+        self.assertTrue((await self.host.alarm_control('Kitchen', 'zero', 'status'))['stalled'])
+        self.assertEqual(self.calls, before)
+
+    async def test_stalled_recovery_is_once_per_ring_music_only_and_preserves_queue(self):
+        prior = self.prior_music(position=42)
+        await self.host.alarm_start('Kitchen', 'zero', 'library://track/22',
+            message='Morning', tts_engine='ha/tts.piper', speech_delay=120)
+        item_id = self.queue.current_item.queue_item_id
+        before = list(self.data.items)
+        first_session = self.data.session_id
+        self.assertTrue((await self.zero_reports('zero'))['stalled'])
+        result = await self.host.alarm_control('Kitchen', 'zero', 'recover')
+        self.assertTrue(result['recovered'])
+        self.assertEqual(self.data.items, before)
+        self.assertEqual(self.positions[-1], (item_id, 0))
+        self.assertNotEqual(first_session, self.data.session_id)
+        self.assertEqual(self.calls.count('prepare'), 1)
+        self.assertEqual(self.calls.count(('play_index', False)), 1)
+        self.assertFalse(self.mixer._pending)
+        owner = self.mixer.owner('Kitchen', 'zero', self.data.session_id)
+        self.assertEqual(owner['music_gain'], .25)
+        self.assertEqual(owner['resume_position'], 42)
+        self.assertEqual(owner['resume_item_id'], prior.queue_item_id)
+        calls = list(self.calls)
+        self.assertFalse((await self.host.alarm_control('Kitchen', 'zero', 'recover'))['recovered'])
+        self.assertTrue((await self.zero_reports('zero'))['recovery_attempted'])
+        result = await self.host.alarm_control('Kitchen', 'zero', 'recover')
+        self.assertTrue(result['stalled'])
+        self.assertFalse(result['recovered'])
+        self.assertEqual(self.calls, calls)
+        await self.host.alarm_control('Kitchen', 'zero', 'snooze')
+        self.assertEqual(self.positions[-1], (prior.queue_item_id, 42))
+        await self.host.alarm_start('Kitchen', 'wake', 'library://track/22')
+        self.assertFalse((await self.zero_reports('wake'))['recovery_attempted'])
+        self.assertTrue((await self.host.alarm_control('Kitchen', 'wake', 'recover'))['recovered'])
+
+    async def test_stale_single_zero_and_gaps_are_not_continuous_stalls(self):
+        await self.host.alarm_start('Kitchen', 'sparse', 'library://track/22')
+        await self.host.alarm_control('Kitchen', 'sparse', 'status')
+        self.now = 60
+        self.assertFalse((await self.host.alarm_control('Kitchen', 'sparse', 'recover'))['recovered'])
+        self.queue.elapsed_time_last_updated += 60
+        self.assertNotIn('stalled', await self.host.alarm_control('Kitchen', 'sparse', 'status'))
+        self.assertNotIn('stalled', await self.zero_reports('sparse', 28))
+        self.assertTrue((await self.zero_reports('sparse', 2))['stalled'])
+
+    async def test_watchdog_tolerates_ten_second_provider_updates_with_jitter(self):
+        await self.host.alarm_start('Kitchen', 'jitter', 'library://track/22')
+        await self.host.alarm_control('Kitchen', 'jitter', 'status')
+        for index in range(3):
+            self.now += 10.2
+            self.queue.elapsed_time_last_updated += 10.2
+            status = await self.host.alarm_control('Kitchen', 'jitter', 'status')
+            self.assertEqual(status.get('stalled', False), index == 2)
+
+    async def test_subsecond_report_jitter_still_counts_as_zero_seconds(self):
+        await self.host.alarm_start('Kitchen', 'subsecond', 'library://track/22')
+        self.queue.elapsed_time = .1
+        self.player.state.elapsed_time = .05
+        await self.zero_reports('subsecond', 28)
+        self.queue.elapsed_time = .9
+        self.player.state.elapsed_time = .8
+        self.assertTrue((await self.zero_reports('subsecond', 2))['stalled'])
+        self.queue.elapsed_time = 1
+        self.assertFalse((await self.host.alarm_control('Kitchen', 'subsecond', 'recover'))['recovered'])
+
+    async def test_natural_loop_resets_observation_but_not_ring_recovery_budget(self):
+        await self.host.alarm_start('Kitchen', 'loop', 'library://track/22')
+        await self.zero_reports('loop')
+        await self.host.alarm_control('Kitchen', 'loop', 'recover')
+        self.queue.state = State.IDLE
+        await self.host.alarm_control('Kitchen', 'loop', 'restart')
+        self.assertNotIn('stalled', await self.zero_reports('loop', 28))
+        self.assertTrue((await self.zero_reports('loop', 2))['recovery_attempted'])
+        before = list(self.calls)
+        self.assertFalse((await self.host.alarm_control('Kitchen', 'loop', 'recover'))['recovered'])
+        self.assertEqual(self.calls, before)
+
+    async def test_progress_unknown_positions_pause_and_unavailable_reset_watchdog(self):
+        await self.host.alarm_start('Kitchen', 'progress', 'library://track/22')
+        for obj, field, value in (
+                (self.queue, 'elapsed_time', 1), (self.player.state, 'elapsed_time', 1),
+                (self.queue, 'elapsed_time', None), (self.queue, 'elapsed_time', True),
+                (self.queue, 'elapsed_time', float('nan')),
+                (self.player.state, 'elapsed_time', None),
+                (self.player.state, 'elapsed_time', False),
+                (self.player.state, 'available', False),
+                (self.player.state, 'playback_state', State.PAUSED),
+                (self.queue, 'elapsed_time_last_updated', float('inf'))):
+            with self.subTest(field=field, value=value):
+                await self.zero_reports('progress', 28)
+                old = getattr(obj, field)
+                setattr(obj, field, value)
+                result = await self.host.alarm_control('Kitchen', 'progress', 'recover')
+                self.assertFalse(result['recovered'])
+                setattr(obj, field, old)
+                self.assertNotIn('stalled', await self.zero_reports('progress', 2))
+        self.assertEqual(len(self.positions), 1)
+
+    async def test_recovery_rechecks_session_item_source_group_and_progress_under_lock(self):
+        await self.host.alarm_start('Kitchen', 'races', 'library://track/22')
+        self.assertTrue((await self.zero_reports('races'))['stalled'])
+        user_copy = types.SimpleNamespace(queue_item_id='copy', uri='library://track/22')
+        self.data.items.append(user_copy)
+        before = list(self.calls)
+        for obj, field, value in (
+                (self.data, 'session_id', 'other-session'),
+                (self.queue, 'current_item', user_copy),
+                (self.player.state, 'active_source', 'other-source'),
+                (self.player.state, 'active_group', 'group'),
+                (self.player.state, 'synced_to', 'group'),
+                (self.player.state, 'type', 'group'),
+                (self.player.state, 'group_members', ['Kitchen', 'Other']),
+                (self.queue, 'elapsed_time', 3)):
+            old = getattr(obj, field)
+            setattr(obj, field, value)
+            result = await self.host.alarm_control('Kitchen', 'races', 'recover')
+            self.assertFalse(result.get('recovered', False))
+            setattr(obj, field, old)
+        self.assertFalse((await self.host.alarm_control('Kitchen', 'wrong-run', 'recover'))['owned'])
+        self.assertEqual(self.calls, before)
+
+    async def test_recovery_waiting_for_queue_lock_cannot_revive_snoozed_alarm(self):
+        self.prior_music()
+        await self.host.alarm_start('Kitchen', 'race', 'library://track/22')
+        await self.zero_reports('race')
+        async with self.lock:
+            self.lock_owner = asyncio.current_task()
+            recovery = asyncio.create_task(self.host.alarm_control('Kitchen', 'race', 'recover'))
+            await asyncio.sleep(0)
+            await self.host.alarm_control('Kitchen', 'race', 'snooze')
+            self.lock_owner = None
+            before = list(self.calls)
+        self.assertFalse((await recovery)['owned'])
+        self.assertEqual(self.calls, before)
+        self.assertEqual(self.positions[-1], ('prior', 73))
+
+    async def test_external_pause_stop_or_pending_intent_prevents_recovery(self):
+        self.install_generated_queue_controls()
+        for action in ('pause', 'stop'):
+            run = 'cancel-' + action
+            await self.host.alarm_start('Kitchen', run, 'library://track/22')
+            await self.zero_reports(run)
+            segment = self.mixer.alarm_segments[('Kitchen', run)]
+            segment['command_pending'] = True
+            self.assertTrue((await self.host.alarm_control('Kitchen', run, 'recover'))['command_pending'])
+            segment['command_pending'] = False
+            await getattr(self.host, action)('Kitchen')
+            before = list(self.calls)
+            self.assertTrue((await self.host.alarm_control('Kitchen', run, 'recover'))['dismiss_requested'])
+            self.assertEqual(self.calls, before)
+
+    async def test_recovery_uncertain_dispatch_is_tombstoned_before_playback(self):
+        await self.host.alarm_start('Kitchen', 'uncertain-recover', 'library://track/22')
+        await self.zero_reports('uncertain-recover')
+        original = self.host._play_index
+        async def lost(*args, **kwargs):
+            self.assertTrue(self.mixer.alarm_segments[('Kitchen', 'uncertain-recover')]['recovery_attempted'])
+            await original(*args, **kwargs)
+            raise TimeoutError('private audio URL')
+        self.host._play_index = lost
+        with self.assertRaises(TimeoutError):
+            await self.host.alarm_control('Kitchen', 'uncertain-recover', 'recover')
+        await self.zero_reports('uncertain-recover')
+        before = list(self.calls)
+        self.assertFalse((await self.host.alarm_control('Kitchen', 'uncertain-recover', 'recover'))['recovered'])
+        self.assertEqual(self.calls, before)
+
+    async def test_recovery_preserves_manual_volume_without_enabling_ramp(self):
+        await self.host.alarm_start('Kitchen', 'manual', 'library://track/22')
+        await self.zero_reports('manual')
+        self.player.state.volume_level = 11
+        self.assertTrue((await self.host.alarm_control('Kitchen', 'manual', 'recover'))['recovered'])
+        self.assertEqual(self.player.state.volume_level, 11)
+        await self.host.alarm_control('Kitchen', 'manual', 'stop')
+        self.assertEqual(self.player.state.volume_level, 11)
+
+    async def test_recovery_permission_and_unknown_volume_fail_before_playback(self):
+        await self.host.alarm_start('Kitchen', 'denied-recover', 'library://track/22')
+        await self.zero_reports('denied-recover')
+        before = list(self.calls)
+        self.denied = True
+        with self.assertRaises(PermissionError):
+            await self.host.alarm_control('Kitchen', 'denied-recover', 'recover')
+        self.denied = False
+        self.player.state.volume_level = None
+        with self.assertRaisesRegex(ValueError, 'Check the speaker volume'):
+            await self.host.alarm_control('Kitchen', 'denied-recover', 'recover')
+        self.assertEqual(self.calls, before)
+        self.assertTrue(self.mixer.alarm_segments[('Kitchen', 'denied-recover')]['recovery_attempted'])
 
     def install_generated_queue_controls(self):
         """Run the actual patched upstream Stop/Pause, not a status-response fake."""

@@ -49,7 +49,7 @@ def tag_for(alarm_id, run):
 
 
 class AlarmNotifications:
-    """Serialize updates with occurrence-scoped Dismiss and phase-scoped Snooze.
+    """Serialize occurrence-scoped Dismiss/Sleep in and phase-scoped Snooze.
 
     Action tokens are scoped to the exact active occurrence (and phase for Snooze). Anyone with
     access to the selected phone's lock screen can use its buttons by design.
@@ -128,21 +128,26 @@ class AlarmNotifications:
             if run and run.get("phone_target"):
                 if previous != (run["phone_target"], tag):
                     await self._clear(run["phone_target"], tag)
-                await self._persist(alarm_id, run, phone_target="", phone_token="", phone_dismiss_token="")
+                await self._persist(alarm_id, run, phone_target="", phone_token="",
+                                    phone_dismiss_token="", phone_sleep_in_token="")
             return
         if run.get("phone_target") and run["phone_target"] != target and previous != (run["phone_target"], tag):
             await self._clear(run["phone_target"], tag)
         snooze = can_snooze(alarm, run)
+        sleep_in = alarm["allow_sleep_in"] and alarm["mode"] != "school"
         fingerprint = (run["started"], run["status"], run["snoozes"], run.get("escalated", False),
-                       target, alarm["name"], alarm["phone_wake_screen"], snooze)
+                       target, alarm["name"], alarm["phone_wake_screen"], snooze, sleep_in)
         if self.last.get(alarm_id) == fingerprint:
             return
         token = uuid.uuid4().hex
         dismiss_token = run.get("phone_dismiss_token")
         if not dismiss_token or run.get("phone_target") != target:
             dismiss_token = uuid.uuid4().hex
+        sleep_in_token = run.get("phone_sleep_in_token") if sleep_in else ""
+        if sleep_in and (not sleep_in_token or run.get("phone_target") != target):
+            sleep_in_token = uuid.uuid4().hex
         if not await self._persist(alarm_id, run, phone_token=token, phone_target=target,
-                                   phone_dismiss_token=dismiss_token):
+                                   phone_dismiss_token=dismiss_token, phone_sleep_in_token=sleep_in_token):
             return
         # A phase change during persistence must not publish stale controls.
         if run["status"] != fingerprint[1] or run["snoozes"] != fingerprint[2]:
@@ -151,6 +156,8 @@ class AlarmNotifications:
         actions = [{"action": f"{PREFIX}:{alarm_id}:{dismiss_token}:dismiss", "title": "Dismiss", "authenticationRequired": False}]
         if snooze:
             actions.append({"action": f"{PREFIX}:{alarm_id}:{token}:snooze", "title": f"Snooze {alarm['snooze_minutes']} min", "authenticationRequired": False})
+        if sleep_in:
+            actions.append({"action": f"{PREFIX}:{alarm_id}:{sleep_in_token}:sleep_in", "title": "Sleep in", "authenticationRequired": False})
         data = {"tag": tag, "channel": "HA-AlarmClock controls", "importance": "high",
                 "priority": "high", "ttl": 0, "visibility": "public", "persistent": True,
                 "sticky": True, "alert_once": True, "notification_icon": "mdi:alarm", "actions": actions}
@@ -174,7 +181,7 @@ class AlarmNotifications:
         if not isinstance(action, str) or len(action) > 160:
             return
         parts = action.split(":")
-        if len(parts) != 4 or parts[0] != PREFIX or parts[3] not in ("dismiss", "snooze") or not re.fullmatch(r"[0-9a-f]{32}", parts[2]):
+        if len(parts) != 4 or parts[0] != PREFIX or parts[3] not in ("dismiss", "snooze", "sleep_in") or not re.fullmatch(r"[0-9a-f]{32}", parts[2]):
             return
         try:
             await self.manager.async_action(parts[1], parts[3], phone_token=parts[2])

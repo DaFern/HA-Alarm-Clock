@@ -113,6 +113,33 @@ Automated tests use fakes, not a real phone or push gateway.
 
 ## Scheduled selected-song alarms (deployed candidate; acceptance pending)
 
+### Stalled playback recovery (source-only follow-up)
+
+When Music Assistant repeatedly reports “playing” at zero for 30 continuous
+seconds, the alarm requests one guarded music-only retry for that ring. The
+companion rechecks the exact run, session, queue item, source and grouping under
+its playback lock. It reuses the unique alarm item, preserves queue edits,
+interrupted-playback restoration and manual volume, and never regenerates or
+replays speech. Snooze wake-ups receive a fresh recovery allowance; natural
+song loops do not reset that allowance.
+
+Only fresh repeated zero-position observations count: unknown/invalid positions,
+progress, paused/unavailable playback and reporting gaps reset the observation.
+A single old zero from a player with sparse reporting is insufficient. Timing
+uses the companion's monotonic clock and existing polling; recovery may be late.
+The 30 seconds start after playback dispatch, not during briefing preparation.
+
+The retry is recorded before dispatch in both HA's run and the companion's ring
+segment. An uncertain response is never blindly retried, including after an HA
+restart. If recovery fails or the new session stalls again, the normal playback
+error is displayed and automatic playback is blocked for that run; existing
+opt-in help alerts still apply. Snooze, Dismiss, external Stop/Pause and takeover
+retain their guards. No generic media-player stop/play fallback is used.
+
+The HA source now requires companion feature `stalled_playback_recovery`.
+**Neither side of this follow-up has been deployed or physically verified.**
+Reported progress cannot establish that the speaker was audible.
+
 ### Timed volume increases (project-only follow-up; issue #3)
 
 Under **More settings → Volume and repeats**, music alarms can opt into

@@ -482,6 +482,18 @@
     test("active school alarm has dismiss but no sleep-in", !!q('[data-action="dismiss"]') && !q('[data-action="sleep_in"]'));
     test("deadline / snooze limit disables snooze", q('[data-action="snooze"]').disabled);
     test("editing and disabling active alarm are blocked", !q('[data-action="edit"]') && q("#list .power").disabled);
+    const beforeSnoozeDisplay=deep(data.alarms[0]);
+    data.alarms[0].mode='weekdays'; data.alarms[0].allow_sleep_in=true;
+    data.alarms[0].snooze_enabled=true; data.alarms[0].max_snoozes=3;
+    data.alarms[0].run={status:'snoozed',snoozes:1,escalated:false}; push(); await flush();
+    test('snoozing alarm hides Snooze entirely rather than disabling it', !q('.active-actions [data-action="snooze"]'));
+    test('snoozing alarm retains Stop alarm and allowed Sleep in', !!q('.active-actions [data-action="dismiss"]') && !!q('.active-actions [data-action="sleep_in"]') && q('.active-actions').querySelectorAll('button').length===2);
+    test('snoozing active controls do not overflow on narrow cards', q('.active-actions').scrollWidth<=q('.active-actions').clientWidth+1);
+    data.alarms[0].run.status='ringing'; push(); await flush();
+    test('Snooze returns when alarm resumes ringing with snoozes left', !!q('.active-actions [data-action="snooze"]') && !q('.active-actions [data-action="snooze"]').disabled);
+    data.alarms[0].allow_sleep_in=false; data.alarms[0].run.status='snoozed'; push(); await flush();
+    test('snoozing without sleep-in permission shows only Stop alarm', q('.active-actions').querySelectorAll('button').length===1 && !!q('.active-actions [data-action="dismiss"]'));
+    data.alarms[0]=beforeSnoozeDisplay;
     data.alarms[0].run=null; push(); await flush();
     await click("edit");
     test("mobile layout does not overflow", document.documentElement.scrollWidth <= window.innerWidth + 1);
@@ -587,10 +599,15 @@
       q('#music-test').scrollIntoView();
     }
     if (new URLSearchParams(location.search).has('preview')) await click('preview');
-    if (new URLSearchParams(location.search).get('review')==='list') {
+    if (['list','snoozed'].includes(new URLSearchParams(location.search).get('review'))) {
       card._draft=null;
       data.alarms[0]={...data.alarms[0],name:'Jarvis Alarm',person:'Sir',enabled:true,time:'07:30',mode:'weekdays',weekdays:[0,1,2,3,4],speaker:'media_player.lottie_s_speaker',deadline:'07:45',next:'2026-11-18T07:30:00Z',run:{status:'dismissed',snoozes:0,error:'Music Assistant did not confirm the operation. Check the speaker and companion build.'}};
       data.alarms.push({...deep(data.alarms[0]),id:'alarm-test',name:'Test Alarm',person:'',time:'09:17',deadline:'',run:null});
+      if (new URLSearchParams(location.search).get('review')==='snoozed') {
+        data.alarms=data.alarms.slice(0,1);
+        data.alarms[0]={...data.alarms[0],name:'Days off',allow_sleep_in:true,deadline:'',
+          run:{status:'snoozed',snoozes:1,error:''}};
+      }
       card._data=deep(data);
       card._renderList(); card._renderEditor(); card._renderMusic();
       const reviewStyle=document.createElement('style'); reviewStyle.textContent='#editor,#music-test,body>#results{display:none!important}'; card.shadowRoot.append(reviewStyle); document.querySelector('#results').hidden=true; window.scrollTo(0,0);

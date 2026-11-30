@@ -497,7 +497,7 @@ class HouseholdAlarmsCard extends HTMLElement {
           ${this._data.test_results?.[alarm.id] ? `<div class="notice">${esc(this._data.test_results[alarm.id])}</div>` : ""}
           </div><div class="alarm-tools">${this._power(alarm.enabled, alarm.id, active || this._busy, `Turn ${alarm.name} ${alarm.enabled ? "off" : "on"}`)}
           ${active ? "" : `${this._alarmAction("edit", `Edit ${label}`, '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/>')}${this._alarmAction("test", `Test ${label}`, '<path d="M11 5 6 9H3v6h3l5 4Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/>')}${this._alarmAction("delete", `Delete ${label}`, '<path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="m19 6-1 14H6L5 6"/><path d="M10 11v5M14 11v5"/>')}`}</div></div>
-          ${active ? `<div class="actions active-actions"><button data-action="snooze" ${!alarm.snooze_enabled || run.snoozes >= alarm.max_snoozes || run.escalated ? "disabled" : ""}>Snooze</button><button class="primary" data-action="dismiss">Stop alarm</button>${alarm.allow_sleep_in && alarm.mode !== "school" ? '<button data-action="sleep_in">Sleep in</button>' : ""}</div>` : ""}</section>`;
+          ${active ? `<div class="actions active-actions">${run.status === "ringing" ? `<button data-action="snooze" ${!alarm.snooze_enabled || run.snoozes >= alarm.max_snoozes || run.escalated ? "disabled" : ""}>Snooze</button>` : ""}<button class="primary" data-action="dismiss">Stop alarm</button>${alarm.allow_sleep_in && alarm.mode !== "school" ? '<button data-action="sleep_in">Sleep in</button>' : ""}</div>` : ""}</section>`;
       }).join("") : '<p>No alarms yet. Add an alarm, save it, then test the sound before turning it on.</p>');
   }
 

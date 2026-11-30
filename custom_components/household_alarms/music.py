@@ -15,7 +15,10 @@ PROTOCOL = 2
 FEATURES = {
     "selected_track", "speech_delay", "music_only", "preserve_queue",
     "restore_playback", "queue_mode_lease",
+    "stalled_playback_recovery",
 }
+STALLED_ERROR = "Alarm playback is still stalled at zero after recovery. Check Music Assistant and the speaker; no further playback retries will be made for this ring."
+RECOVERY_ERROR = "Alarm playback stalled at zero and recovery was not confirmed. Check Music Assistant and the speaker; no further playback retries will be made for this ring."
 
 
 async def command(client, name, *, timeout=90, **data):
@@ -205,6 +208,38 @@ class AlarmMusic:
                 or type(result.get("owned")) is not bool or result["owned"]):
             raise AlarmError("Music Assistant could not safely restore the alarm queue settings")
 
+    async def _recover_stalled(self, state):
+        """Persist one attempt per ring before sending an ownership-checked retry."""
+        async with self.manager.lock:
+            if (self.manager.closed or self.manager.runs.get(self.alarm["id"]) is not self.run
+                    or self.run.get("status") != "ringing"
+                    or self.run.get("music_attempt") != self.attempt
+                    or self.run.get("music_blocked")):
+                return
+            if self.server_resolver(self.manager.hass, self.alarm["speaker"]) != self.alarm["music_server"]:
+                raise AlarmError("The Music Assistant connection changed; alarm recovery was not attempted")
+            if (state.get("recovery_attempted") is True
+                    or self.run.get("music_recovery_attempt") == self.attempt):
+                raise AlarmError(STALLED_ERROR)
+            previous = dict(self.run)
+            self.run["music_recovery_attempt"] = self.attempt
+            try:
+                await self.manager._save()
+            except BaseException:
+                self.run.clear()
+                self.run.update(previous)
+                raise
+        # Snooze/Dismiss may have run during the save. No awaits separate this
+        # final local guard and dispatch; MA rechecks run/session ownership too.
+        if self.manager.closed or self.run.get("status") != "ringing":
+            return
+        if self.server_resolver(self.manager.hass, self.alarm["speaker"]) != self.alarm["music_server"]:
+            raise AlarmError("The Music Assistant connection changed; alarm recovery was not attempted")
+        try:
+            await self.control("recover")
+        except AlarmError:
+            raise AlarmError(RECOVERY_ERROR) from None
+
     async def _persist(self, **fields):
         async with self.manager.lock:
             if self.manager.runs.get(self.alarm["id"]) is not self.run:
@@ -313,7 +348,9 @@ class AlarmMusic:
                 if warning and self.manager.warnings.get(f"volume:{self.alarm['id']}") != warning:
                     self.manager.warnings[f"volume:{self.alarm['id']}"] = warning
                     self.manager.changed()
-                if state.get("state") == "idle":
+                if state.get("stalled") is True:
+                    await self._recover_stalled(state)
+                elif state.get("state") == "idle":
                     # MA checks ownership again under its queue lock. Speech is not rearmed.
                     restarted = await self.control("restart")
                     if not restarted["owned"]:

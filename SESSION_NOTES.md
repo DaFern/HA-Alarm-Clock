@@ -52,3 +52,9 @@
 - Implemented per-ring interrupted-track/position capture, unique-item cleanup and guarded Snooze/Dismiss restoration. Snooze wake-ups captured current music afresh; queue edits/copies and playback takeover were preserved.
 - Added default-off repeat-message-after-snooze across settings, UI, scheduled alarms and saved Tests, with once-per-snooze attempt persistence. Retained sleep-switch dismissal behavior without adding control of restored music.
 - Passed 309 MA-native Python tests with no skips; system Python passed 303 with 6 skips. Browser checks passed 157/157/156/156 at 320/390/620/1280px; companion Ruff/mypy and generated/published AST checks passed. Published companion `aabb3e2` and documented the matching 0.7.0b6 deployment steps. Left deployment, restarts, configured source pins and physical acceptance unchanged.
+
+## 2026-11-30 — source-only stalled playback recovery
+- Confirmed the reported alarm snoozed at 07:02 and resumed at 07:07, while MA reported playing at zero and the Alexa entity reported idle. Detailed MA log discovery was unauthorized; the underlying playback failure remained unconfirmed.
+- Added the approved 30-second fresh-zero watchdog and one guarded music-only recovery per ring to the project integration and generated companion, including saved-alarm Tests. Kept speech single-use, queue/restoration/manual-volume protections and Snooze/Dismiss/takeover guards; required the new companion capability.
+- Passed 392 MA-native Python tests with zero skips, including five real FFmpeg tests and generated installation checks. Found no new Ruff diagnostic categories/functions against baseline; existing lint warnings remained.
+- Preserved earlier uncommitted notification/UI work. Left all changes uncommitted/unpushed and undeployed; performed no live playback, backup, app update or restart. Matching companion/HA deployment and physical speaker acceptance remained pending.

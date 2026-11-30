@@ -546,6 +546,180 @@ class ScheduledMusicTests(unittest.IsolatedAsyncioTestCase):
             await self.delivery.play()
         self.assertEqual(self.count('alarm_start'), 0)
 
+    async def test_companion_without_stall_recovery_is_rejected_before_start(self):
+        self.features.remove('stalled_playback_recovery')
+        with self.assertRaisesRegex(fixture.model.AlarmError, 'Update Music Assistant'):
+            await self.delivery.play()
+        self.assertEqual(self.count('alarm_start'), 0)
+
+    def recovery_run(self):
+        self.run.update(music_attempt='existing', briefing_attempted=True)
+        self.delivery = music.AlarmMusic(self.manager, self.alarm, self.run,
+            resolver=self.resolver, server_resolver=self.server_resolver)
+        self.delivery.client, self.delivery.queue_id = self.client, 'Kitchen'
+
+    async def test_stall_recovery_is_persisted_before_dispatch_and_not_repeated(self):
+        self.recovery_run()
+        original = self.command
+        async def persisted(name, **kwargs):
+            if kwargs.get('action') == 'recover':
+                self.assertEqual(self.manager.store.data['runs'][self.alarm['id']]['music_recovery_attempt'],
+                                 'existing')
+            return await original(name, **kwargs)
+        self.client.send_command = persisted
+        await self.delivery._recover_stalled({'stalled': True})
+        self.assertEqual(self.count('alarm_control', 'recover'), 1)
+        self.assertEqual(self.count('alarm_start'), 0)
+        with self.assertRaisesRegex(fixture.model.AlarmError, 'still stalled'):
+            await self.delivery._recover_stalled({'stalled': True})
+        self.assertEqual(self.count('alarm_control', 'recover'), 1)
+        # HA restart retains the attempt; it cannot reset the recovery budget.
+        self.delivery = music.AlarmMusic(self.manager, self.alarm, self.run,
+            resolver=self.resolver, server_resolver=self.server_resolver)
+        with self.assertRaisesRegex(fixture.model.AlarmError, 'still stalled'):
+            await self.delivery._recover_stalled({'stalled': True})
+        self.assertEqual(self.count('alarm_control', 'recover'), 1)
+
+    async def test_snooze_fresh_attempt_gets_new_recovery_budget(self):
+        self.recovery_run()
+        await self.delivery._recover_stalled({'stalled': True})
+        self.run.update(music_attempt='after-snooze', snoozes=1)
+        self.delivery = music.AlarmMusic(self.manager, self.alarm, self.run,
+            resolver=self.resolver, server_resolver=self.server_resolver)
+        self.delivery.client, self.delivery.queue_id = self.client, 'Kitchen'
+        await self.delivery._recover_stalled({'stalled': True})
+        self.assertEqual(self.count('alarm_control', 'recover'), 2)
+        self.assertEqual(self.run['music_recovery_attempt'], 'after-snooze')
+
+    async def test_recovery_save_failure_prevents_dispatch_and_rolls_back_marker(self):
+        self.recovery_run()
+        self.manager.store.fail = True
+        with self.assertRaises(OSError):
+            await self.delivery._recover_stalled({'stalled': True})
+        self.assertFalse(self.calls)
+        self.assertNotIn('music_recovery_attempt', self.run)
+
+    async def test_recovery_rechecks_run_status_and_connection_before_dispatch(self):
+        self.recovery_run()
+        for field, value in (('status', 'snoozed'), ('status', 'dismissed'),
+                             ('music_attempt', 'new-attempt'), ('music_blocked', True)):
+            before = deepcopy(self.run)
+            self.run[field] = value
+            await self.delivery._recover_stalled({'stalled': True})
+            self.run.clear()
+            self.run.update(before)
+        self.manager.runs[self.alarm['id']] = dict(self.run)
+        await self.delivery._recover_stalled({'stalled': True})
+        self.manager.runs[self.alarm['id']] = self.run
+        self.server_id = 'another-server'
+        with self.assertRaisesRegex(fixture.model.AlarmError, 'connection changed'):
+            await self.delivery._recover_stalled({'stalled': True})
+        self.assertFalse(self.calls)
+
+    async def test_recovery_waiting_for_local_lock_loses_to_snooze(self):
+        self.recovery_run()
+        async with self.manager.lock:
+            task = asyncio.create_task(self.delivery._recover_stalled({'stalled': True}))
+            await asyncio.sleep(0)
+            self.run['status'] = 'snoozed'
+        await task
+        self.assertFalse(self.calls)
+
+    async def test_recovery_server_exhaustion_and_uncertain_dispatch_never_retry(self):
+        self.recovery_run()
+        with self.assertRaisesRegex(fixture.model.AlarmError, 'still stalled'):
+            await self.delivery._recover_stalled({'stalled': True, 'recovery_attempted': True})
+        self.assertFalse(self.calls)
+        self.client.send_command = AsyncMock(side_effect=TimeoutError('private URL'))
+        with self.assertRaisesRegex(fixture.model.AlarmError, 'recovery was not confirmed') as error:
+            await self.delivery._recover_stalled({'stalled': True})
+        self.assertNotIn('private', str(error.exception))
+        with self.assertRaisesRegex(fixture.model.AlarmError, 'still stalled'):
+            await self.delivery._recover_stalled({'stalled': True})
+        self.assertEqual(self.client.send_command.await_count, 1)
+
+    async def test_generated_stalled_playback_recovers_once_then_reports_failure(self):
+        import test_ma_test_commands as companion_tests
+        companion = companion_tests.MACommandTests()
+        await companion.asyncSetUp()
+        self.recovery_run()
+        self.hass.states.set(self.alarm['speaker'], 'playing', media_position=0)
+        try:
+            await companion.host.alarm_start('Kitchen', 'existing', 'library://track/42')
+            commands = []
+            async def send(name, **kwargs):
+                commands.append(deepcopy(kwargs))
+                return await getattr(companion.host, name.split('/')[-1])(**kwargs)
+            self.client.send_command = send
+            async def advance(_seconds):
+                companion.now += 2
+                companion.queue.elapsed_time_last_updated += 2
+            with patch.object(music.asyncio, 'sleep', advance), \
+                    patch.object(fixture.manager_module, 'AlarmMusic', return_value=self.delivery):
+                await self.manager._deliver(self.alarm['id'])
+            self.assertEqual(sum(call.get('action') == 'recover' for call in commands), 1)
+            self.assertEqual(len(companion.positions), 2)
+            self.assertEqual(self.count('alarm_start'), 0)
+            self.assertTrue(self.run['music_blocked'])
+            self.assertIn('still stalled at zero', self.run['error'])
+            self.assertIn('still stalled at zero',
+                self.manager.store.data['runs'][self.alarm['id']]['error'])
+            self.assertIsNone(self.run['music_attempt'])
+            self.assertFalse(self.manager.owners)
+        finally:
+            companion.doCleanups()
+
+    async def test_selected_saved_test_recovers_and_surfaces_repeat_stall_without_saving(self):
+        import test_ma_test_commands as companion_tests
+        for progresses in (True, False):
+            with self.subTest(progresses=progresses):
+                companion = companion_tests.MACommandTests()
+                await companion.asyncSetUp()
+                tester = self.manager.music_tests
+                tester.resolver = self.resolver
+                tester.clock = lambda: companion.now
+                self.manager.runs = {}
+                commands = []
+                async def send(name, **kwargs):
+                    commands.append(deepcopy(kwargs))
+                    return await getattr(companion.host, name.split('/')[-1])(**kwargs)
+                self.client.send_command = send
+                def count(action):
+                    return sum(call.get('action') == action for call in commands)
+                try:
+                    with patch.object(fixture.load('ma_audio'), 'resolve_server_id', self.server_resolver):
+                        await tester.async_start_selected(self.alarm)
+                        await self.settle(lambda: count('status') >= 1 or tester.task.done())
+                        self.assertEqual(tester.session['status'], 'playing')
+                        for _ in range(32):
+                            before = count('status')
+                            companion.now += 2
+                            companion.queue.elapsed_time_last_updated += 2
+                            if progresses and count('recover'):
+                                companion.queue.elapsed_time += 2
+                                companion.player.state.elapsed_time += 2
+                            tester.event.set()
+                            await self.settle(lambda: count('status') > before or tester.task.done())
+                            if tester.task.done():
+                                break
+                        await self.settle(lambda: count('recover') or tester.task.done())
+                        self.assertEqual(count('recover'), 1)
+                        self.assertEqual(companion.calls.count('prepare'), 1)
+                        self.assertEqual(len(companion.positions), 2)
+                        if progresses:
+                            self.assertEqual(tester.session['status'], 'playing')
+                            self.assertFalse(tester.task.done())
+                        else:
+                            await self.settle(lambda: tester.task.done())
+                            self.assertEqual(tester.session['status'], 'failed')
+                            self.assertIn('still stalled at zero', tester.session['message'])
+                        self.assertIsNone(self.manager.store.data)
+                finally:
+                    if tester.active:
+                        await tester.async_action(tester.session['id'], 'dismiss')
+                        await tester.task
+                    companion.doCleanups()
+
     async def test_connection_replaced_under_same_entity_id_never_plays_wrong_song(self):
         self.server_id = 'another-server'
         with self.assertRaises(fixture.model.AlarmError):

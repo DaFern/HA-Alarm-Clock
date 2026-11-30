@@ -333,7 +333,8 @@ class AlarmManager:
             if not alarm or not run or run["status"] not in ACTIVE:
                 raise AlarmError("This alarm is not active")
             if phone_token is not None:
-                expected_token = run.get("phone_dismiss_token") if action == "dismiss" else run.get("phone_token")
+                token_field = {"dismiss": "phone_dismiss_token", "sleep_in": "phone_sleep_in_token"}.get(action, "phone_token")
+                expected_token = run.get(token_field)
                 if (not alarm["phone_enabled"] or not isinstance(phone_token, str)
                         or not isinstance(expected_token, str) or not expected_token
                         or not secrets.compare_digest(phone_token, expected_token)):
@@ -356,6 +357,8 @@ class AlarmManager:
                 run["phone_token"] = uuid.uuid4().hex
             if action in ("dismiss", "sleep_in") and run.get("phone_dismiss_token"):
                 run["phone_dismiss_token"] = uuid.uuid4().hex
+            if action in ("dismiss", "sleep_in") and run.get("phone_sleep_in_token"):
+                run["phone_sleep_in_token"] = uuid.uuid4().hex
             try:
                 await self._save()
             except Exception:

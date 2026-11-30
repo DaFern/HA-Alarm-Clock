@@ -303,7 +303,19 @@ class MusicTests:
                     if warning and self.session["message"] != warning:
                         self.session["message"] = warning
                         self.manager.changed()
-                    if status.get("state") == "idle":
+                    if self.selected and status.get("stalled") is True:
+                        from .music import RECOVERY_ERROR, STALLED_ERROR
+                        if status.get("recovery_attempted") is True:
+                            raise AlarmError(STALLED_ERROR)
+                        if resolve_server_id(self.manager.hass, self.session["speaker"]) != alarm["music_server"]:
+                            raise AlarmError("The Music Assistant connection changed; recovery was not attempted")
+                        if self.desired != "playing":
+                            continue
+                        try:
+                            await self._control("recover")
+                        except AlarmError:
+                            raise AlarmError(RECOVERY_ERROR) from None
+                    elif status.get("state") == "idle":
                         restarted = await self._control("restart")
                         if not restarted.get("owned"):
                             raise AlarmError("The test no longer owns this playback")

@@ -1,5 +1,26 @@
 # Morning handoff — 2026-11-18
 
+## 2026-11-30 — stalled-at-zero recovery (source only)
+
+- Added a 30-second continuous-zero watchdog to the generated companion's
+  ownership-checked alarm status/control path. It requires repeated fresh
+  position reports, not an extrapolated UI clock or one stale zero.
+- Added one music-only `recover` attempt per ring, tombstoned before dispatch.
+  It retains the unique item, queue/restoration data, background gain and manual
+  volume. It never re-arms speech. Local and companion guards preserve
+  Snooze/Dismiss/external commands/takeover; a second stall or uncertain recovery
+  produces the existing visible playback-error/blocked-run handling.
+- Applied the same recovery to confirmed saved-alarm Tests. HA requires the new
+  `stalled_playback_recovery` capability; deploy the matching companion before HA.
+- Left existing uncommitted notification/UI changes intact. No live files,
+  installed app, source pin, playback state or restart was changed.
+- Passed 392 MA-native Python tests with zero skips, including five real FFmpeg
+  tests and the generated full-source installer check. Ruff found no new
+  diagnostic categories/functions against the pre-change baseline; existing
+  companion complexity/docstring and test unused-import warnings remained.
+- Deployment and physical scheduled/Snooze speaker acceptance remain separate,
+  pending approval. Do not infer a live fix from the source-only implementation.
+
 ## Current source-only candidate: 0.7.0b6 queue lifecycle
 
 Companion source is published on `ha-alarmclock-2.10.12` in

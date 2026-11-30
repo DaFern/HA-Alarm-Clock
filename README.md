@@ -14,6 +14,20 @@ The current scheduled-song mode, including music-only alarms and voice over musi
 
 ## Current candidate: 0.7.0b6 (source only)
 
+### Stalled playback recovery (source only)
+
+Scheduled music and saved-alarm Tests detect fresh reports of “playing” stuck
+at zero for 30 continuous seconds. They request one ownership-checked,
+music-only recovery per ring, without replaying the briefing or replacing the
+queue. Snooze starts a fresh ring/recovery allowance. Failure or a second stall
+surfaces a playback error and blocks further automatic retries.
+
+This requires the new `stalled_playback_recovery` companion capability. Both
+the HA code and generated MA companion need separately approved deployment;
+this change does not update the installed integration/app or recover a live alarm.
+Progress reporting is not proof of audible output. Sparse/stale or missing
+position reports do not authorize playback recovery.
+
 ### Issue #4 follow-up: next dates and preserved music queues
 
 The card uses Home Assistant's timezone for **Next: Today / Tomorrow / dd/mm/yy**

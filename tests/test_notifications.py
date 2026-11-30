@@ -84,7 +84,7 @@ class PhoneControlTests(unittest.IsolatedAsyncioTestCase):
         self.hass.services.handler = handler
         await self.sync()
         data = self.controls()[0]['data']
-        self.assertEqual([row['title'] for row in data['actions']], ['Dismiss', 'Snooze 5 min'])
+        self.assertEqual([row['title'] for row in data['actions']], ['Dismiss', 'Snooze 5 min', 'Sleep in'])
         self.assertTrue(all(not row['authenticationRequired'] for row in data['actions']))
         self.assertEqual(data['visibility'], 'public')
         self.assertEqual(data['priority'], 'high')
@@ -121,7 +121,7 @@ class PhoneControlTests(unittest.IsolatedAsyncioTestCase):
         await self.press(old_action)
         self.assertEqual(self.run['snoozes'], 1)
         await self.sync()
-        self.assertEqual(len(self.controls()[-1]['data']['actions']), 1)
+        self.assertEqual([row['title'] for row in self.controls()[-1]['data']['actions']], ['Dismiss', 'Sleep in'])
         self.assertEqual(self.controls()[-1]['data']['tag'], old_tag)
         self.assertIn('Snoozed', self.controls()[-1]['message'])
         self.assertEqual(sum(row['message'] == 'command_screen_on' for row in self.messages()), 1)
@@ -152,7 +152,7 @@ class PhoneControlTests(unittest.IsolatedAsyncioTestCase):
             self.alarm.update(fields)
             self.phone.last.clear()
             await self.sync()
-            self.assertEqual(len(self.controls()[-1]['data']['actions']), 1)
+            self.assertEqual([row['title'] for row in self.controls()[-1]['data']['actions']], ['Dismiss', 'Sleep in'])
             await self.press(self.action('dismiss').replace(':dismiss', ':snooze'))
             self.assertEqual(self.run['snoozes'], 0)
         self.alarm.update(snooze_enabled=True, max_snoozes=3, time='07:00', deadline='07:30')
@@ -161,7 +161,7 @@ class PhoneControlTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(notifications.dt_util, 'now', return_value=now):
             self.phone.last.clear()
             await self.sync()
-            self.assertEqual(len(self.controls()[-1]['data']['actions']), 1)
+            self.assertEqual([row['title'] for row in self.controls()[-1]['data']['actions']], ['Dismiss', 'Sleep in'])
 
     async def test_old_occurrence_and_wrong_alarm_tokens_are_rejected(self):
         await self.sync()
@@ -225,8 +225,10 @@ class PhoneControlTests(unittest.IsolatedAsyncioTestCase):
         snapshot = self.manager.snapshot()
         self.assertNotIn('phone_token', snapshot['alarms'][0]['run'])
         self.assertNotIn('phone_dismiss_token', snapshot['alarms'][0]['run'])
+        self.assertNotIn('phone_sleep_in_token', snapshot['alarms'][0]['run'])
         self.assertNotIn(self.run['phone_token'], str(snapshot))
         self.assertNotIn(self.run['phone_dismiss_token'], str(snapshot))
+        self.assertNotIn(self.run['phone_sleep_in_token'], str(snapshot))
 
     async def test_malformed_foreign_and_missing_actions_are_ignored(self):
         await self.sync()
@@ -339,6 +341,81 @@ class PhoneControlTests(unittest.IsolatedAsyncioTestCase):
         self.hass.services.handler = None
         await self.press(old)
         self.assertEqual(self.run['status'], 'dismissed')
+
+    async def test_sleep_in_button_stays_during_snooze_and_clears_without_sleep_switch_change(self):
+        self.alarm.update(bedtime_entity='input_boolean.bedtime', clear_sleep_on_dismiss=True)
+        self.hass.states.set('input_boolean.bedtime', 'on')
+        await self.sync()
+        sleep_in = self.action('sleep_in')
+        await self.press(self.action('snooze'))
+        await self.sync()
+        self.assertEqual(self.action('sleep_in'), sleep_in)
+        self.assertFalse(any(row['action'].endswith(':snooze') for row in self.controls()[-1]['data']['actions']))
+        await self.press(sleep_in)
+        await self.sync()
+        self.assertEqual(self.run['status'], 'sleeping_in')
+        self.assertTrue(self.alarm['allow_sleep_in'])
+        self.assertFalse(self.run['phone_sleep_in_token'])
+        self.assertEqual(self.messages()[-1]['message'], 'clear_notification')
+        self.assertFalse(any(domain == 'input_boolean' for domain, *_ in self.hass.services.calls))
+        await self.press(sleep_in)
+        self.assertEqual(self.run['status'], 'sleeping_in')
+
+    async def test_sleep_in_hidden_and_old_action_rejected_when_permission_is_removed(self):
+        await self.sync()
+        old = self.action('sleep_in')
+        self.alarm['allow_sleep_in'] = False
+        await self.press(old)
+        self.assertEqual(self.run['status'], 'ringing')
+        await self.sync()
+        self.assertFalse(self.run['phone_sleep_in_token'])
+        self.assertEqual([row['title'] for row in self.controls()[-1]['data']['actions']], ['Dismiss', 'Snooze 5 min'])
+
+    async def test_school_mode_hides_and_rejects_sleep_in_even_with_old_permission_and_token(self):
+        await self.sync()
+        old = self.action('sleep_in')
+        self.alarm['mode'] = 'school'
+        await self.press(old)
+        self.assertEqual(self.run['status'], 'ringing')
+        await self.sync()
+        self.assertFalse(any(row['action'].endswith(':sleep_in') for row in self.controls()[-1]['data']['actions']))
+
+    async def test_sleep_in_token_is_separate_from_dismiss_and_snooze_tokens(self):
+        await self.sync()
+        sleep_in, dismiss, snooze = self.action('sleep_in'), self.action('dismiss'), self.action('snooze')
+        self.assertEqual(len({value.split(':')[2] for value in (sleep_in, dismiss, snooze)}), 3)
+        for action in (sleep_in.replace(':sleep_in', ':dismiss'), sleep_in.replace(':sleep_in', ':snooze'),
+                       dismiss.replace(':dismiss', ':sleep_in'), snooze.replace(':snooze', ':sleep_in')):
+            await self.press(action)
+            self.assertEqual(self.run['status'], 'ringing')
+
+    async def test_sleep_in_survives_resume_and_same_occurrence_restart(self):
+        await self.sync()
+        old = self.action('sleep_in')
+        await self.press(self.action('snooze'))
+        await self.sync()
+        now = datetime.now(timezone.utc)
+        self.run['next_ring'] = (now - timedelta(seconds=1)).isoformat()
+        self.alarm['enabled'] = True
+        self.manager._deliver = AsyncMock()
+        await self.manager._tick(now)
+        restarted = notifications.AlarmNotifications(self.manager, targets=self.phone.targets)
+        await restarted._sync(self.alarm['id'])
+        self.assertEqual(self.action('sleep_in'), old)
+        await self.press(old)
+        self.assertEqual(self.run['status'], 'sleeping_in')
+
+    async def test_old_occurrence_and_changed_phone_target_sleep_in_are_rejected(self):
+        await self.sync()
+        old = self.action('sleep_in')
+        self.alarm['phone_service'] = 'notify.mobile_app_other'
+        await self.sync()
+        await self.press(old)
+        self.assertEqual(self.run['status'], 'ringing')
+        current = self.action('sleep_in')
+        self.manager.runs[self.alarm['id']] = fixture.run_at(datetime.now(timezone.utc) + timedelta(days=1))
+        await self.press(current)
+        self.assertEqual(self.manager.runs[self.alarm['id']]['status'], 'ringing')
 
     async def test_worker_is_background_and_shutdown_cancels_pending_push(self):
         gate = asyncio.Event()

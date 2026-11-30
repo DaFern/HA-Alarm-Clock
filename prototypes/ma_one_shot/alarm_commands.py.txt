@@ -13,6 +13,7 @@
                 "selected_track", "speech_delay", "music_only", "volume_ramp",
                 "preserve_queue", "restore_playback", "queue_mode_lease",
                 "external_command_dismissal",
+                "stalled_playback_recovery",
             ],
             "queue_modes": {
                 "repeat_mode": repeat_mode,
@@ -161,7 +162,7 @@
     ) -> dict[str, Any]:
         """Release one alarm segment, restoring only the music it interrupted."""
         self._check_player_permission(queue_id)
-        if action not in ("status", "snooze", "restart", "stop", "restore_modes"):
+        if action not in ("status", "snooze", "restart", "recover", "stop", "restore_modes"):
             raise InvalidDataError("Unknown alarm action")
         if volume_level is not None:
             if action != "restart" or type(volume_level) is not int or not 1 <= volume_level <= 100:
@@ -182,9 +183,9 @@
             # A lost response must not stop the restored music or restore twice.
             return dict(mixer.alarm_releases[key])
         segment = mixer.alarm_segments.get(key)
-        if action in ("status", "restart") and segment and segment.get("command_pending") is True:
+        if action in ("status", "restart", "recover") and segment and segment.get("command_pending") is True:
             return {"protocol": 2, "owned": False, "command_pending": True}
-        if action in ("status", "restart") and segment and segment.get("dismiss_requested") is True:
+        if action in ("status", "restart", "recover") and segment and segment.get("dismiss_requested") is True:
             # Explicit queue Stop/Pause clears ownership before HA can poll.
             # Retain intent for this exact run, without claiming control of new audio.
             return {"protocol": 2, "owned": False, "dismiss_requested": True}
@@ -231,6 +232,8 @@
                     "restored_modes": restored,
                 }
             return {"protocol": 2, "owned": False}
+        if action == "recover":
+            return await self._alarm_recover(queue_id, run_id, owner)
         if action == "restart":
             # Natural song loops only. Snooze wakes use a fresh alarm_start and
             # capture whatever is playing then, with a new one-shot speech ID.
@@ -247,7 +250,83 @@
             await self._play_index(queue_id, owner["item_id"], 0, False, briefing_owner=owner)
         elif action in ("snooze", "stop"):
             return await self._alarm_release(queue_id, run_id, owner)
-        return {"protocol": 2, "owned": True, "state": data.queue.state.value}
+        result = {"protocol": 2, "owned": True, "state": data.queue.state.value}
+        if self._alarm_stalled(queue_id, run_id):
+            result.update(stalled=True, recovery_attempted=bool(segment and segment.get("recovery_attempted")))
+        return result
+
+    async def _alarm_recover(
+        self, queue_id: str, run_id: str, owner: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Retry only verified stalled playback while holding the queue lock."""
+        mixer = self.mass.streams.audio.briefings
+        data = self._queue_data[queue_id]
+        segment = mixer.alarm_segments.get((queue_id, run_id))
+        player = self.mass.players.get_player(queue_id)
+        # This second, locked check must still see fresh zero-position reports.
+        stalled = self._alarm_stalled(queue_id, run_id)
+        attempted = bool(segment and segment.get("recovery_attempted"))
+        if not stalled or attempted:
+            return {"protocol": 2, "owned": True, "state": data.queue.state.value,
+                    "stalled": stalled, "recovery_attempted": attempted, "recovered": False}
+        assert segment is not None
+        assert player is not None
+        # Tombstone before any await, including an uncertain/failed dispatch.
+        segment["recovery_attempted"] = True
+        # Preserve manual volume changes even when the ramp is disabled.
+        actual = player.state.volume_level
+        if type(actual) is not int or not 0 <= actual <= 100:
+            raise InvalidDataError("Check the speaker volume before recovering its song")
+        if actual != owner["volume_level"]:
+            owner.update(volume_level=actual, ramp_suspended=True, original_volume=None)
+        mixer.cancel(queue_id, run_id)
+        await self._play_index(queue_id, owner["item_id"], 0, False, briefing_owner=owner)
+        segment.pop("zero_progress", None)
+        return {"protocol": 2, "owned": True, "state": data.queue.state.value, "recovered": True}
+
+    def _alarm_stalled(self, queue_id: str, run_id: str) -> bool:
+        """
+        Observe reported zeros, not the UI's extrapolated playback clock.
+
+        Require 30 continuous seconds in the same session and fresh repeated
+        reports. A single old zero from a sparse-reporting player is not a stall.
+        Call only after ownership checks while holding the queue lock.
+        """
+        mixer = self.mass.streams.audio.briefings
+        data = self._queue_data[queue_id]
+        segment = mixer.alarm_segments.get((queue_id, run_id))
+        player = self.mass.players.get_player(queue_id)
+        if segment is None:
+            return False
+        position = getattr(data.queue, "elapsed_time", None)
+        reported_at = getattr(data.queue, "elapsed_time_last_updated", None)
+        player_position = getattr(player.state, "elapsed_time", None) if player else None
+        if (not data.session_id or player is None
+                or not player.state.available
+                or data.queue.state != PlaybackState.PLAYING
+                or player.state.playback_state not in (PlaybackState.PLAYING, PlaybackState.IDLE)
+                or type(position) not in (int, float) or not 0 <= position < 1
+                or type(player_position) not in (int, float) or not 0 <= player_position < 1
+                or type(reported_at) not in (int, float) or not 0 < reported_at < float("inf")):
+            segment.pop("zero_progress", None)
+            return False
+        now = mixer.clock()
+        watch = segment.get("zero_progress")
+        if (watch is None or watch["session_id"] != data.session_id
+                or reported_at < watch["reported_at"]):
+            watch = {"session_id": data.session_id, "since": now, "reported_at": reported_at,
+                     "last_report": now, "repeated": False}
+            segment["zero_progress"] = watch
+        elif reported_at > watch["reported_at"]:
+            # A gap in observations is not evidence of continuous stalled playback.
+            if now - watch["last_report"] > 20:
+                watch["since"] = now
+                watch["repeated"] = False
+            else:
+                watch["repeated"] = True
+            watch.update(reported_at=reported_at, last_report=now)
+        return bool(watch["repeated"] and now - watch["since"] >= 30
+                    and now - watch["last_report"] <= 20)
 
     def _capture_alarm_external_command(self, queue_id: str) -> Any:
         """Capture only a current owned segment before an explicit queue command."""
