@@ -1,5 +1,46 @@
 # Morning handoff — 2026-11-18
 
+## 2026-12-01 — approved deployment and verified Core recovery
+
+- Published HA source `9afed6a`, matching app `.4` wrapper `59056e3` and
+  parity-preserving server source `c0a56af` on their existing `main` branches.
+  App CI [46626186422](https://github.com/DaFern/music-assistant-alarm-clock-app/actions/runs/46626186422)
+  passed native amd64/arm64 builds, actual-runtime regressions and installed
+  template checks. Server validation passed 620 queue-controller tests and
+  companion AST/mixer parity plus targeted lint, formatting and type checks.
+- Created and verified completed HA+dedicated-app backup `c957c25c` (not
+  password-protected). The backup service timed out, but Supervisor reported
+  success; it was not submitted again. Retained a hash-verified two-file
+  rollback copy at
+  `/data/v2/cache/opencode/household_alarms-before-9afed6a-20261201T102643Z`.
+- The attempted dismissal found the run already inactive; the service returned
+  an error and read-back confirmed zero active alarms. No dismissal was retried.
+  App-store refresh was unauthorized through HAB. The user manually updated
+  the dedicated app; version `2.10.14-alarmclock.4` was verified started with
+  no update in progress. Its update already restarted MA, so no extra MA
+  restart was issued.
+- Deployed only `notifications.py` and `frontend/household-alarms-card.js`.
+  All 18 installed Python/JavaScript/manifest files matched the published
+  source; Python compilation and HA configuration validation passed.
+  No YAML, alarm settings, provider options, app identity or immutable base
+  image digest changed.
+- Issued the approved Core restart once. The call disconnected with HTTP 502
+  and was not retried. After a scheduled 70-second grace period, Core reported
+  `RUNNING`, `household_alarms` and its sensor were loaded, two alarms remained
+  enabled, no alarms were active, the bedroom MA speaker was idle and the
+  `.4` app remained started. The bounded Core log window contained other
+  integrations' startup errors/warnings but no alarm-load error.
+- Visually checked `/smart-home/Settings` at 390px and 1280px. Both alarms
+  rendered with their schedules and normal inactive controls, no active
+  Ringing badge, and the completed run's historical playback-error details
+  remained available. The new active-failure badge/control behavior was
+  verified offline, not by starting a new live alarm. Existing open phone
+  sessions may require a full refresh to load the changed JavaScript.
+- No test audio, feature-test notification or scheduled-alarm trigger was
+  sent. Alexa's underlying silence and physical recovery acceptance remain
+  unresolved. MA startup logs also showed Plex Connect duplicate-port/unload
+  errors; they were left untouched as outside this change.
+
 ## 2026-12-01 — player-report freshness and failure status (source only)
 
 - Reproduced the queue-refresh false positive: an unchanged player position

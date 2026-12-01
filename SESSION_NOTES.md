@@ -58,3 +58,9 @@
 - Added the approved 30-second fresh-zero watchdog and one guarded music-only recovery per ring to the project integration and generated companion, including saved-alarm Tests. Kept speech single-use, queue/restoration/manual-volume protections and Snooze/Dismiss/takeover guards; required the new companion capability.
 - Passed 392 MA-native Python tests with zero skips, including five real FFmpeg tests and generated installation checks. Found no new Ruff diagnostic categories/functions against baseline; existing lint warnings remained.
 - Preserved earlier uncommitted notification/UI work. Left all changes uncommitted/unpushed and undeployed; performed no live playback, backup, app update or restart. Matching companion/HA deployment and physical speaker acceptance remained pending.
+
+## 2026-12-01 — player freshness and failure-status deployment
+- Reproduced queue-refresh false stalls and misleading Ringing labels; published HA `9afed6a`, app `.4` `59056e3` and matching server `c0a56af` on `main`. Passed 400 project tests, four-width browser checks, 620 server queue tests and native amd64/arm64 app CI `46626186422`.
+- Verified HA+app backup `c957c25c` and two-file rollback copy `/data/v2/cache/opencode/household_alarms-before-9afed6a-20261201T102643Z`. The user updated MA after the tool's store refresh was unauthorized; verified `.4` running and made no extra MA restart.
+- Deployed only notification/card code, verified 18 runtime code/manifest files and passed configuration validation. Issued one approved Core restart, did not retry its 502, and verified RUNNING/integration load after 70 seconds with two enabled alarms, none active and Bedroom Speaker idle.
+- Visually checked the live card at phone/desktop widths. Preserved historical error details, left unrelated startup/Plex warnings alone and played no test audio; Alexa silence and audible recovery acceptance remained unresolved.
