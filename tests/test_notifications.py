@@ -99,6 +99,77 @@ class PhoneControlTests(unittest.IsolatedAsyncioTestCase):
         await self.sync()
         self.assertEqual(len(self.messages()), before)
 
+    async def test_playback_failure_replaces_ringing_without_changing_controls_or_waking_again(self):
+        await self.sync()
+        tag = self.controls()[-1]['data']['tag']
+        dismiss, sleep_in = self.action('dismiss'), self.action('sleep_in')
+        wakes = sum(row['message'] == 'command_screen_on' for row in self.messages())
+        self.run.update(error='Playback stalled; private diagnostic detail', music_blocked=True)
+        await self.sync()
+        self.assertEqual(len(self.controls()), 2)
+        self.assertEqual(self.controls()[-1]['message'], self.alarm['name'] + ' — Playback failed')
+        self.assertEqual(self.controls()[-1]['data']['tag'], tag)
+        self.assertEqual(self.action('dismiss'), dismiss)
+        self.assertEqual(self.action('sleep_in'), sleep_in)
+        self.assertEqual([row['title'] for row in self.controls()[-1]['data']['actions']],
+                         ['Dismiss', 'Snooze 5 min', 'Sleep in'])
+        self.assertEqual(sum(row['message'] == 'command_screen_on' for row in self.messages()), wakes)
+        self.assertNotIn('private diagnostic', str(self.messages()))
+        self.assertEqual(self.run['status'], 'ringing')
+        self.assertFalse(any(domain == 'media_player' for domain, *_ in self.hass.services.calls))
+        before = len(self.messages())
+        self.run['cycles'] += 1
+        self.run['error'] = 'Different private diagnostic detail'
+        await self.sync()
+        self.assertEqual(len(self.messages()), before)
+        await self.press(dismiss)
+        await self.sync()
+        self.assertEqual(self.run['status'], 'dismissed')
+        self.assertEqual(self.messages()[-1]['message'], 'clear_notification')
+
+    async def test_error_or_blocked_flag_alone_shows_failure_and_clearing_both_republishes(self):
+        for fields in ({'error': 'Playback failed', 'music_blocked': False},
+                       {'error': '', 'music_blocked': True}):
+            with self.subTest(fields=fields):
+                self.run.update(fields)
+                await self.sync()
+                self.assertIn('Playback failed', self.controls()[-1]['message'])
+                self.run.update(error='', music_blocked=False)
+                await self.sync()
+                self.assertIn('Alarm ringing', self.controls()[-1]['message'])
+
+    async def test_snoozed_phase_takes_precedence_over_old_playback_failure(self):
+        self.run.update(error='Old playback error', music_blocked=True)
+        await self.sync()
+        self.assertEqual(len(self.messages()), 1)  # No screen wake for failed playback.
+        await self.press(self.action('snooze'))
+        await self.sync()
+        self.assertEqual(self.run['status'], 'snoozed')
+        self.assertIn('Snoozed until', self.controls()[-1]['message'])
+        self.assertNotIn('Playback failed', self.controls()[-1]['message'])
+        self.assertEqual([row['title'] for row in self.controls()[-1]['data']['actions']],
+                         ['Dismiss', 'Sleep in'])
+
+    async def test_failure_change_during_token_persistence_cannot_publish_a_stale_label(self):
+        original = self.phone._persist
+        for initial, after in (('', 'New failure'), ('Old failure', '')):
+            with self.subTest(initial=initial, after=after):
+                self.run['error'] = initial
+                self.phone.last.clear()
+                self.phone.dirty = False
+                before = len(self.messages())
+                async def persist(*args, **kwargs):
+                    result = await original(*args, **kwargs)
+                    self.run['error'] = after
+                    return result
+                with patch.object(self.phone, '_persist', side_effect=persist):
+                    await self.sync()
+                self.assertEqual(len(self.messages()), before)
+                self.assertTrue(self.phone.dirty)
+                await self.sync()
+                expected = 'Playback failed' if after else 'Alarm ringing'
+                self.assertIn(expected, self.controls()[-1]['message'])
+
     async def test_disabled_option_sends_nothing_even_with_help_alerts_enabled(self):
         self.alarm.update(phone_enabled=False, notify_enabled=True)
         await self.sync()

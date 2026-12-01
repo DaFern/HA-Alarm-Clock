@@ -135,8 +135,9 @@ class AlarmNotifications:
             await self._clear(run["phone_target"], tag)
         snooze = can_snooze(alarm, run)
         sleep_in = alarm["allow_sleep_in"] and alarm["mode"] != "school"
+        failed = run["status"] == "ringing" and bool(run.get("error") or run.get("music_blocked"))
         fingerprint = (run["started"], run["status"], run["snoozes"], run.get("escalated", False),
-                       target, alarm["name"], alarm["phone_wake_screen"], snooze, sleep_in)
+                       target, alarm["name"], alarm["phone_wake_screen"], snooze, sleep_in, failed)
         if self.last.get(alarm_id) == fingerprint:
             return
         token = uuid.uuid4().hex
@@ -149,8 +150,9 @@ class AlarmNotifications:
         if not await self._persist(alarm_id, run, phone_token=token, phone_target=target,
                                    phone_dismiss_token=dismiss_token, phone_sleep_in_token=sleep_in_token):
             return
-        # A phase change during persistence must not publish stale controls.
-        if run["status"] != fingerprint[1] or run["snoozes"] != fingerprint[2]:
+        # A phase or playback-failure change must not publish stale controls/status.
+        if (run["status"] != fingerprint[1] or run["snoozes"] != fingerprint[2]
+                or (run["status"] == "ringing" and bool(run.get("error") or run.get("music_blocked"))) != failed):
             self.dirty = True
             return
         actions = [{"action": f"{PREFIX}:{alarm_id}:{dismiss_token}:dismiss", "title": "Dismiss", "authenticationRequired": False}]
@@ -162,11 +164,13 @@ class AlarmNotifications:
                 "priority": "high", "ttl": 0, "visibility": "public", "persistent": True,
                 "sticky": True, "alert_once": True, "notification_icon": "mdi:alarm", "actions": actions}
         status = "Alarm ringing" if run["status"] == "ringing" else "Snoozed until " + run["next_ring"]
+        if failed:
+            status = "Playback failed"
         await self._send(target, {"title": "HA-AlarmClock", "message": html.escape(alarm["name"]) + " — " + status, "data": data})
         self.shown[alarm_id] = (target, tag)
         self.last[alarm_id] = fingerprint
         self.manager.warnings.pop(f"phone:{alarm_id}", None)
-        if run["status"] == "ringing" and alarm["phone_wake_screen"]:
+        if run["status"] == "ringing" and not failed and alarm["phone_wake_screen"]:
             android = any(item["service"] == target and item["android"] for item in self.targets(self.manager.hass))
             if android and run.get("phone_token") == token:
                 try:

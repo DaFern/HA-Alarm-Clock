@@ -654,6 +654,8 @@ class ScheduledMusicTests(unittest.IsolatedAsyncioTestCase):
             async def advance(_seconds):
                 companion.now += 2
                 companion.queue.elapsed_time_last_updated += 2
+                companion.player.state.elapsed_time_last_updated += 2
+                self.assertLessEqual(companion.now, 90, 'Fresh zero reports did not terminate the repeated-stall test')
             with patch.object(music.asyncio, 'sleep', advance), \
                     patch.object(fixture.manager_module, 'AlarmMusic', return_value=self.delivery):
                 await self.manager._deliver(self.alarm['id'])
@@ -695,6 +697,7 @@ class ScheduledMusicTests(unittest.IsolatedAsyncioTestCase):
                             before = count('status')
                             companion.now += 2
                             companion.queue.elapsed_time_last_updated += 2
+                            companion.player.state.elapsed_time_last_updated += 2
                             if progresses and count('recover'):
                                 companion.queue.elapsed_time += 2
                                 companion.player.state.elapsed_time += 2

@@ -491,6 +491,23 @@
     test('snoozing active controls do not overflow on narrow cards', q('.active-actions').scrollWidth<=q('.active-actions').clientWidth+1);
     data.alarms[0].run.status='ringing'; push(); await flush();
     test('Snooze returns when alarm resumes ringing with snoozes left', !!q('.active-actions [data-action="snooze"]') && !q('.active-actions [data-action="snooze"]').disabled);
+    test('healthy ringing run keeps the existing label', q('.alarm-heading .pill').textContent==='Ringing');
+    const beforeFailureCalls=calls.length;
+    data.alarms[0].run.error='Stalled at zero after recovery <img src=x onerror="window.attacked=true">';
+    data.alarms[0].run.music_blocked=true; push(); await flush();
+    test('failed ringing run says Playback failed instead of Ringing', q('.alarm-heading .pill').textContent==='Playback failed' && !q('.alarm-heading').textContent.includes('Ringing'));
+    test('failed run keeps Stop, Snooze and allowed Sleep in', ['dismiss','snooze','sleep_in'].every((action) => !!q(`.active-actions [data-action="${action}"]`) && !q(`.active-actions [data-action="${action}"]`).disabled));
+    test('failed run details are escaped and display causes no playback request', q('.playback-warning p').textContent.includes('<img') && !window.attacked && calls.length===beforeFailureCalls);
+    test('failed status and controls fit narrow cards', q('.alarm-row').scrollWidth<=q('.alarm-row').clientWidth+1 && q('.active-actions').scrollWidth<=q('.active-actions').clientWidth+1);
+    await click('dismiss');
+    const failedDismiss=calls.slice(beforeFailureCalls).findLast((call) => call.type==='household_alarms/action');
+    test('Stop on a failed run still sends the guarded dismiss action', failedDismiss?.action==='dismiss' && failedDismiss.alarm_id===data.alarms[0].id);
+    data.alarms[0].run.error=''; push(); await flush();
+    test('blocked run without error text still says Playback failed', q('.alarm-heading .pill').textContent==='Playback failed');
+    data.alarms[0].run.status='snoozed'; push(); await flush();
+    test('snoozed phase overrides historical playback failure', q('.alarm-heading .pill').textContent==='Snoozing' && !q('.active-actions [data-action="snooze"]'));
+    data.alarms[0].run.status='ringing'; data.alarms[0].run.music_blocked=false; push(); await flush();
+    test('clearing playback failure restores the normal ringing label', q('.alarm-heading .pill').textContent==='Ringing');
     data.alarms[0].allow_sleep_in=false; data.alarms[0].run.status='snoozed'; push(); await flush();
     test('snoozing without sleep-in permission shows only Stop alarm', q('.active-actions').querySelectorAll('button').length===1 && !!q('.active-actions [data-action="dismiss"]'));
     data.alarms[0]=beforeSnoozeDisplay;
@@ -599,7 +616,7 @@
       q('#music-test').scrollIntoView();
     }
     if (new URLSearchParams(location.search).has('preview')) await click('preview');
-    if (['list','snoozed'].includes(new URLSearchParams(location.search).get('review'))) {
+    if (['list','snoozed','failed'].includes(new URLSearchParams(location.search).get('review'))) {
       card._draft=null;
       data.alarms[0]={...data.alarms[0],name:'Jarvis Alarm',person:'Sir',enabled:true,time:'07:30',mode:'weekdays',weekdays:[0,1,2,3,4],speaker:'media_player.lottie_s_speaker',deadline:'07:45',next:'2026-11-18T07:30:00Z',run:{status:'dismissed',snoozes:0,error:'Music Assistant did not confirm the operation. Check the speaker and companion build.'}};
       data.alarms.push({...deep(data.alarms[0]),id:'alarm-test',name:'Test Alarm',person:'',time:'09:17',deadline:'',run:null});
@@ -607,6 +624,11 @@
         data.alarms=data.alarms.slice(0,1);
         data.alarms[0]={...data.alarms[0],name:'Days off',allow_sleep_in:true,deadline:'',
           run:{status:'snoozed',snoozes:1,error:''}};
+      }
+      if (new URLSearchParams(location.search).get('review')==='failed') {
+        data.alarms=data.alarms.slice(0,1);
+        data.alarms[0]={...data.alarms[0],name:'Dan work',time:'07:00',allow_sleep_in:true,deadline:'',
+          run:{status:'ringing',snoozes:1,music_blocked:true,error:'Playback could not be confirmed. Automatic playback is blocked for this run; check the speaker and dismiss the alarm.'}};
       }
       card._data=deep(data);
       card._renderList(); card._renderEditor(); card._renderMusic();

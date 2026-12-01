@@ -28,6 +28,17 @@ this change does not update the installed integration/app or recover a live alar
 Progress reporting is not proof of audible output. Sparse/stale or missing
 position reports do not authorize playback recovery.
 
+The 1 December source correction uses the player's position-report timestamp,
+not Music Assistant's locally refreshed queue timestamp. Queue refreshes alone
+cannot establish a stall or spend the recovery attempt. A provider that supplies
+only an initial zero, without repeated position reports, cannot authorize this
+automatic recovery; that is unconfirmed playback, not evidence that audio works.
+An active ringing run with a playback error or block now displays **Playback
+failed** on the card and phone, retaining its existing Stop/Dismiss, Snooze and
+permitted Sleep in controls. Snoozed runs still display their snoozed phase.
+Failure updates do not expose diagnostic text on the lock screen or request
+another screen wake. These corrections are source-only, not deployed audio fixes.
+
 ### Issue #4 follow-up: next dates and preserved music queues
 
 The card uses Home Assistant's timezone for **Next: Today / Tomorrow / dd/mm/yy**

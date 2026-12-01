@@ -1,5 +1,34 @@
 # Morning handoff — 2026-11-18
 
+## 2026-12-01 — player-report freshness and failure status (source only)
+
+- Reproduced the queue-refresh false positive: an unchanged player position
+  anchor could be treated as repeated fresh zeros because only the queue's
+  locally derived timestamp advanced. The watchdog now observes the player's
+  `elapsed_time_last_updated`, rejecting missing/invalid anchors and resetting
+  observation on rollback. The 30-second window, report-gap limit, one-attempt
+  budget, ownership, queue restoration and speech safeguards are unchanged.
+- A ringing run with `error` or `music_blocked` displays **Playback failed** on
+  the card and phone without changing its internal lifecycle or action rules.
+  The phone fingerprint tracks the visible failure state, including changes
+  during token persistence. Occurrence-scoped Dismiss/Sleep in remain valid;
+  failure updates neither disclose diagnostic text nor request another screen
+  wake. Snoozed runs retain their snoozed label.
+- Added regressions for stale/missing/invalid player reports, queue-only
+  refreshes, player reports independent of queue timestamps, clock rollback,
+  phone failure transitions/races and retained card controls. Updated scheduled
+  and saved-Test integration fixtures to supply explicit player-report anchors.
+- All 400 Python tests passed with zero skips in the isolated MA-native
+  environment, including five synthetic FFmpeg tests and generated installation
+  checks. Chromium passed 210/210/209/209 checks at 320/390/620/1280px.
+- Only this project source was changed. No live integration files, app/server
+  checkout, image pins, deployed services, alarms or speakers were modified.
+  No commit, push, deployment, restart or physical playback test was performed.
+- The 1 December speaker silence remains unexplained. A provider without fresh
+  position reports cannot authorize automatic stall recovery; it must not be
+  treated as healthy or audible. Source preparation does not settle Alexa
+  handoff/stream delivery or confirm that music reached the speaker.
+
 ## 2026-11-30 — stalled-at-zero recovery (source only)
 
 - Added a 30-second continuous-zero watchdog to the generated companion's

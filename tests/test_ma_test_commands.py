@@ -78,7 +78,7 @@ class MACommandTests(unittest.IsolatedAsyncioTestCase):
         self.player = types.SimpleNamespace(state=types.SimpleNamespace(
             type='player', active_group=None, synced_to=None, group_members=[],
              playback_state=State.IDLE, active_source=None, volume_level=23,
-             elapsed_time=0, available=True))
+              elapsed_time=0, elapsed_time_last_updated=1000, available=True))
         async def volume(queue, level):
             self.calls.append(('volume', level))
             self.player.state.volume_level = level
@@ -134,6 +134,7 @@ class MACommandTests(unittest.IsolatedAsyncioTestCase):
             self.queue.corrected_elapsed_time = seek
             self.queue.elapsed_time = self.player.state.elapsed_time = seek
             self.queue.elapsed_time_last_updated += 1
+            self.player.state.elapsed_time_last_updated += 1
             self.player.state.active_source = queue
         self.host._play_index = play_index
         async def stop(queue):
@@ -348,6 +349,7 @@ class MACommandTests(unittest.IsolatedAsyncioTestCase):
         for _ in range(seconds // 2):
             self.now += 2
             self.queue.elapsed_time_last_updated += 2
+            self.player.state.elapsed_time_last_updated += 2
             status = await self.host.alarm_control('Kitchen', run, 'status')
         return status
 
@@ -357,9 +359,11 @@ class MACommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('stalled', await self.zero_reports('zero', 28))
         self.now += 1.99
         self.queue.elapsed_time_last_updated += 1.99
+        self.player.state.elapsed_time_last_updated += 1.99
         self.assertNotIn('stalled', await self.host.alarm_control('Kitchen', 'zero', 'status'))
         self.now += .01
         self.queue.elapsed_time_last_updated += .01
+        self.player.state.elapsed_time_last_updated += .01
         self.assertTrue((await self.host.alarm_control('Kitchen', 'zero', 'status'))['stalled'])
         self.assertEqual(self.calls, before)
 
@@ -402,6 +406,7 @@ class MACommandTests(unittest.IsolatedAsyncioTestCase):
         self.now = 60
         self.assertFalse((await self.host.alarm_control('Kitchen', 'sparse', 'recover'))['recovered'])
         self.queue.elapsed_time_last_updated += 60
+        self.player.state.elapsed_time_last_updated += 60
         self.assertNotIn('stalled', await self.host.alarm_control('Kitchen', 'sparse', 'status'))
         self.assertNotIn('stalled', await self.zero_reports('sparse', 28))
         self.assertTrue((await self.zero_reports('sparse', 2))['stalled'])
@@ -412,6 +417,7 @@ class MACommandTests(unittest.IsolatedAsyncioTestCase):
         for index in range(3):
             self.now += 10.2
             self.queue.elapsed_time_last_updated += 10.2
+            self.player.state.elapsed_time_last_updated += 10.2
             status = await self.host.alarm_control('Kitchen', 'jitter', 'status')
             self.assertEqual(status.get('stalled', False), index == 2)
 
@@ -448,7 +454,7 @@ class MACommandTests(unittest.IsolatedAsyncioTestCase):
                 (self.player.state, 'elapsed_time', False),
                 (self.player.state, 'available', False),
                 (self.player.state, 'playback_state', State.PAUSED),
-                (self.queue, 'elapsed_time_last_updated', float('inf'))):
+                (self.player.state, 'elapsed_time_last_updated', float('inf'))):
             with self.subTest(field=field, value=value):
                 await self.zero_reports('progress', 28)
                 old = getattr(obj, field)
@@ -458,6 +464,66 @@ class MACommandTests(unittest.IsolatedAsyncioTestCase):
                 setattr(obj, field, old)
                 self.assertNotIn('stalled', await self.zero_reports('progress', 2))
         self.assertEqual(len(self.positions), 1)
+
+    async def test_queue_refreshes_cannot_turn_one_stale_player_zero_into_a_stall(self):
+        for playback_state in (State.PLAYING, State.IDLE):
+            with self.subTest(playback_state=playback_state):
+                run = 'queue-refresh-' + playback_state
+                await self.host.alarm_start('Kitchen', run, 'library://track/22')
+                self.player.state.playback_state = playback_state
+                anchor = self.player.state.elapsed_time_last_updated
+                before = list(self.calls)
+                await self.host.alarm_control('Kitchen', run, 'status')
+                for _ in range(45):
+                    self.now += 2
+                    self.queue.elapsed_time_last_updated += 2
+                    status = await self.host.alarm_control('Kitchen', run, 'status')
+                    self.assertNotIn('stalled', status)
+                result = await self.host.alarm_control('Kitchen', run, 'recover')
+                self.assertFalse(result['recovered'])
+                self.assertFalse(result['recovery_attempted'])
+                self.assertEqual(self.player.state.elapsed_time_last_updated, anchor)
+                self.assertEqual(self.calls, before)
+                await self.host.alarm_control('Kitchen', run, 'stop')
+
+    async def test_fresh_player_zero_reports_do_not_require_queue_timestamp_updates(self):
+        await self.host.alarm_start('Kitchen', 'player-reports', 'library://track/22')
+        anchor = self.queue.elapsed_time_last_updated
+        await self.host.alarm_control('Kitchen', 'player-reports', 'status')
+        for index in range(15):
+            self.now += 2
+            self.player.state.elapsed_time_last_updated += 2
+            status = await self.host.alarm_control('Kitchen', 'player-reports', 'status')
+            self.assertEqual(status.get('stalled', False), index == 14)
+        self.assertEqual(self.queue.elapsed_time_last_updated, anchor)
+        self.assertTrue((await self.host.alarm_control('Kitchen', 'player-reports', 'recover'))['recovered'])
+
+    async def test_missing_and_invalid_player_report_timestamps_never_authorize_recovery(self):
+        await self.host.alarm_start('Kitchen', 'invalid-report', 'library://track/22')
+        before = list(self.calls)
+        del self.player.state.elapsed_time_last_updated
+        self.assertFalse((await self.host.alarm_control('Kitchen', 'invalid-report', 'recover'))['recovered'])
+        for value in (None, False, True, 0, -1, float('inf'), float('-inf'), float('nan'), '1000'):
+            with self.subTest(value=value):
+                self.player.state.elapsed_time_last_updated = value
+                for _ in range(16):
+                    self.now += 2
+                    self.queue.elapsed_time_last_updated += 2
+                    status = await self.host.alarm_control('Kitchen', 'invalid-report', 'status')
+                    self.assertNotIn('stalled', status)
+                result = await self.host.alarm_control('Kitchen', 'invalid-report', 'recover')
+                self.assertFalse(result['recovered'])
+        self.assertEqual(self.calls, before)
+
+    async def test_player_report_clock_rollback_resets_continuous_observation(self):
+        await self.host.alarm_start('Kitchen', 'rollback', 'library://track/22')
+        await self.zero_reports('rollback', 28)
+        self.now += 2
+        self.queue.elapsed_time_last_updated += 2
+        self.player.state.elapsed_time_last_updated -= 10
+        self.assertNotIn('stalled', await self.host.alarm_control('Kitchen', 'rollback', 'status'))
+        self.assertNotIn('stalled', await self.zero_reports('rollback', 28))
+        self.assertTrue((await self.zero_reports('rollback', 2))['stalled'])
 
     async def test_recovery_rechecks_session_item_source_group_and_progress_under_lock(self):
         await self.host.alarm_start('Kitchen', 'races', 'library://track/22')
