@@ -1,5 +1,39 @@
 # Morning handoff — 2026-11-18
 
+## 2026-12-02 — approved phone-cleanup deployment
+
+- Committed and pushed the cleanup source to `main` as
+  `ed687a62febf1ef7d107d6bbcc6a86e9c00d8818`. Reran all 421 Python tests
+  with zero skips and targeted lint successfully before deployment.
+- Created HA-only partial backup `9a84c74e` (not password-protected).
+  The service response timed out, but Supervisor subsequently confirmed
+  successful completion; no duplicate backup was submitted. Retained the
+  hash-verified rollback copy at
+  `/data/v2/cache/opencode/household_alarms-before-phone-cleanup-20261202T110228Z`,
+  including a manifest recording that the new module was previously absent.
+- Deployed exactly `manager.py`, `notifications.py` and the new
+  `notification_cleanup.py`. Verified all 19 runtime Python/JavaScript/manifest
+  files against the published source, compiled the Python without cache writes,
+  and passed full HA configuration validation. No YAML, alarm settings,
+  companion templates, MA source/image pins or app options changed.
+- Issued the approved Core restart once. Its request disconnected with HTTP
+  502 and was not retried. After the scheduled 70-second startup grace period,
+  Core reported `RUNNING`; the alarm sensor was freshly loaded with two enabled
+  alarms and none active. The bounded Core startup log window showed other
+  integrations' warnings but no alarm cleanup/load/storage-validation error.
+- Music Assistant stayed started on `2.10.14-alarmclock.4`, without another
+  app update/restart. Its HA provider reconnected after the Core interruption.
+  A transient MA volume report of zero corrected to 70%, matching the Alexa
+  entity, without a volume command. MA still reported playing while Alexa
+  reported idle; this existing playback-state problem was not treated as
+  evidence of audible output or modified by the cleanup change.
+- No feature-test alarm, notification, clear command or audio was triggered.
+  The private ledger/retry behavior was tested offline, not through a live
+  phone receipt/removal acknowledgement. An old stale notification whose
+  identity was already discarded may still need manual removal. The original
+  scheduled-audio fault remains unresolved despite the earlier audible Alexa
+  speech and MA announcement tests.
+
 ## 2026-12-02 — urgent, bounded phone cleanup (source only)
 
 - The user confirmed direct Alexa speech and one MA announcement chime were

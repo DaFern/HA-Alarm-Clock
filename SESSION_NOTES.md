@@ -69,3 +69,8 @@
 - Confirmed another silent-ringing report with one song stream ending at 07:04:47 and stale MA playing state. Dismissed only Dan work with approval; the user heard both the direct Alexa spoken test and one MA announcement chime requested at 30%. Initial scheduled-song audibility remained uncertain.
 - Confirmed zero active alarms while the phone retained stale Ringing controls. Added a private persisted occurrence/phone cleanup ledger, urgent clears and three bounded attempts with expiry, restart/deletion safety and pre-dispatch active-identity guards.
 - Passed 421 native-environment project tests with zero skips and 210/210/209/209 browser checks. Left the cleanup source uncommitted/unpushed and undeployed; sent no further audio or clear commands and made no live file changes, updates or restarts during source preparation. The original scheduled playback fault remained unresolved.
+
+## 2026-12-02 — approved phone-cleanup publication and deployment
+- Committed/pushed cleanup `ed687a6` on `main`, reran 421 tests and lint, and verified completed HA backup `9a84c74e` plus rollback copy `/data/v2/cache/opencode/household_alarms-before-phone-cleanup-20261202T110228Z`.
+- Deployed the three HA Python files, verified all 19 runtime code/manifest files and valid configuration, then issued one approved Core restart without retrying its 502. Verified RUNNING and fresh alarm-sensor load after 70 seconds with two enabled alarms and none active.
+- Left MA `.4` and its pins unchanged; its HA provider reconnected. Made no volume/playback/test-notification commands. Phone removal remained unverified, and MA playing/Alexa idle plus the original scheduled-audio fault remained unresolved.
