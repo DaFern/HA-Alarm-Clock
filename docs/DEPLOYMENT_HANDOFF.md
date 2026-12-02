@@ -1,5 +1,46 @@
 # Morning handoff — 2026-11-18
 
+## 2026-12-02 — urgent, bounded phone cleanup (source only)
+
+- The user confirmed direct Alexa speech and one MA announcement chime were
+  audible. The scheduled song may have been silent from the beginning; its
+  initial audibility remains uncertain. No queued-music/mixed-alarm acceptance
+  or end-of-song fix was established by those announcement tests.
+- HA had zero active alarms after the approved dismissal at 07:50, but the
+  phone still displayed the earlier Ringing controls. A later Core local-push
+  connection error was observed, without enough evidence to associate it with
+  this particular notification-clear request.
+- Added `notification_cleanup.py` and minimal manager/notification wiring.
+  Every exact phone/occurrence-tag identity is saved before publication in an
+  additive private `phone_notifications` ledger, separate from replaceable runs.
+  This retains cleanup across restart, deletion, new runs and uncertain push
+  responses. Legacy data loads without being rewritten during the read.
+- Clear requests now carry `priority: high` and `ttl: 0`. HA service acceptance
+  does not discard the cleanup record or imply phone removal. Each identity has
+  at most three persisted attempts: immediate, then with 30- and 120-second
+  spacing, driven by the existing scheduler with no catch-up bursts. The
+  window expires ten minutes after its first attempt. Exhausted identities
+  retain their budget tombstone until expiry; expired unreferenced records
+  and their transient warnings are pruned. The ledger is capped at 400 records.
+- The current phone/tag identity is checked under the manager lock and again
+  after the persistence await. An active occurrence is not cleared, an old tag
+  does not target a new occurrence, and a changed phone does not redirect old
+  retries. The budget is saved before dispatch, including uncertain/cancelled
+  sends. Persistence failures prevent dispatch. No alarm, speech, playback,
+  ownership, Snooze/Dismiss or volume behavior was changed.
+- Passed all 421 project Python tests with zero skips in the isolated native MA
+  environment, including five synthetic FFmpeg tests. The 21 new cleanup cases
+  cover accepted/offline clears, persistence failures, restarts/deletion,
+  occurrence/phone changes, active-identity races, cancellation, retry/expiry
+  limits, storage validation/capacity and private snapshots. Chromium passed
+  210/210/209/209 checks at 320/390/620/1280px.
+- This follow-up remains uncommitted, unpushed and undeployed. No live files,
+  actual notification clears, further audio, app updates or restarts accompanied
+  source preparation. A future deployment needs all three changed HA Python
+  files and an approved Core restart, not another MA image. This cannot recover
+  identities already forgotten by the old code, and bounded best-effort retries
+  still do not provide a delivery/removal acknowledgement from the phone.
+
 ## 2026-12-01 — approved deployment and verified Core recovery
 
 - Published HA source `9afed6a`, matching app `.4` wrapper `59056e3` and

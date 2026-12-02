@@ -52,6 +52,8 @@ class PhoneControlTests(unittest.IsolatedAsyncioTestCase):
         self.run = fixture.run_at(datetime.now(timezone.utc))
         self.manager.runs[self.alarm['id']] = self.run
         self.phone = self.manager.phone_notifications
+        self.clear_now = 1000.0
+        self.phone.cleanup.clock = lambda: self.clear_now
         self.android = True
         self.phone.targets = lambda hass: [{'service': self.alarm['phone_service'], 'android': self.android}]
         self.phone.schedule = lambda: None  # Drive updates deterministically except worker tests.
@@ -71,6 +73,9 @@ class PhoneControlTests(unittest.IsolatedAsyncioTestCase):
 
     def controls(self):
         return [data for data in self.messages() if isinstance(data.get('data', {}).get('actions'), list)]
+
+    def clears(self):
+        return [data for data in self.messages() if data.get('message') == 'clear_notification']
 
     def action(self, kind):
         return next(row['action'] for row in self.controls()[-1]['data']['actions'] if row['action'].endswith(':' + kind))
@@ -210,7 +215,8 @@ class PhoneControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.run['status'], 'dismissed')
 
     async def test_sleep_in_and_sleep_switch_dismissal_also_clear(self):
-        for status in ('sleeping_in', 'dismissed', 'missed'):
+        for index, status in enumerate(('sleeping_in', 'dismissed', 'missed')):
+            self.run['started'] = (datetime.now(timezone.utc) + timedelta(days=index)).isoformat()
             self.run.update(status='ringing', phone_token='', phone_target='')
             self.phone.last.clear()
             await self.sync()
@@ -313,7 +319,321 @@ class PhoneControlTests(unittest.IsolatedAsyncioTestCase):
         self.manager.alarms.clear()
         self.manager.runs.clear()
         await self.sync()
-        self.assertEqual(self.messages()[-1], {'message': 'clear_notification', 'data': {'tag': tag}})
+        self.assertEqual(self.messages()[-1], {'message': 'clear_notification',
+                                             'data': {'tag': tag, 'priority': 'high', 'ttl': 0}})
+
+    async def test_identity_and_attempt_are_saved_before_urgent_clear_dispatch(self):
+        async def handler(domain, service, data):
+            records = self.manager.store.data['phone_notifications']
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]['target'], self.alarm['phone_service'])
+            self.assertEqual(records[0]['tag'], data['data']['tag'])
+            if data['message'] == 'clear_notification':
+                self.assertEqual(records[0]['attempts'], 1)
+                self.assertEqual(data['data']['priority'], 'high')
+                self.assertEqual(data['data']['ttl'], 0)
+        self.alarm['phone_wake_screen'] = False
+        self.hass.services.handler = handler
+        await self.sync()
+        await self.press(self.action('dismiss'))
+        await self.sync()
+        self.assertEqual(len(self.clears()), 1)
+        self.assertEqual(len(self.manager.store.data['phone_notifications']), 1)
+        self.assertFalse(self.run['phone_target'])
+
+    async def test_accepted_clear_keeps_bounded_retry_budget_without_spamming(self):
+        await self.sync()
+        await self.press(self.action('dismiss'))
+        await self.sync()
+        original = deepcopy(self.clears()[0])
+        for now, expected in ((1029, 1), (1030, 2), (1149, 2), (1150, 3),
+                              (1151, 3), (1599, 3), (1600, 3), (1800, 3)):
+            self.clear_now = now
+            await self.phone.cleanup.retry()
+            self.assertEqual(len(self.clears()), expected, now)
+            self.assertTrue(all(row == original for row in self.clears()))
+        self.assertFalse(self.phone.cleanup.records)
+        self.assertFalse(self.manager.store.data['phone_notifications'])
+        self.assertEqual(self.run['status'], 'dismissed')
+        self.assertFalse(any(domain == 'media_player' for domain, *_ in self.hass.services.calls))
+
+    async def test_offline_clear_is_retried_but_not_indefinitely_or_with_private_errors(self):
+        await self.sync()
+        async def offline(domain, service, data):
+            if data['message'] == 'clear_notification':
+                raise OSError('private endpoint and token')
+        self.hass.services.handler = offline
+        await self.press(self.action('dismiss'))
+        await self.sync()
+        for now in (1030, 1150, 1151, 1200):
+            self.clear_now = now
+            await self.phone.cleanup.retry()
+        self.assertEqual(len(self.clears()), 3)
+        self.assertEqual(self.phone.cleanup.records[0]['attempts'], 3)
+        self.assertTrue(any('retries have ended' in text for text in self.manager.warnings.values()))
+        self.assertNotIn('private', str(self.manager.warnings))
+        self.assertFalse(self.run['phone_token'])
+        self.assertEqual(self.run['status'], 'dismissed')
+
+    async def test_storage_failure_prevents_clear_and_rolls_back_budget(self):
+        await self.sync()
+        self.run['status'] = 'dismissed'
+        self.manager.store.fail = True
+        with self.assertRaises(OSError):
+            await self.sync()
+        self.assertFalse(self.clears())
+        self.assertEqual(self.phone.cleanup.records[0]['attempts'], 0)
+        self.assertEqual(self.phone.cleanup.records[0]['expires'], 0)
+        self.assertTrue(self.run['phone_target'])
+        self.manager.store.fail = False
+        await self.sync()
+        self.assertEqual(len(self.clears()), 1)
+
+    async def test_restart_preserves_retry_budget_and_deadline_after_accepted_clear(self):
+        await self.sync()
+        await self.press(self.action('dismiss'))
+        await self.sync()
+        saved = deepcopy(self.manager.store.data)
+        other = fixture.AlarmManager(self.hass)
+        other.store.data = saved
+        await other.async_load()
+        phone = other.phone_notifications
+        phone.schedule = lambda: None
+        phone.cleanup.clock = lambda: self.clear_now
+        self.assertEqual(phone.cleanup.records[0]['attempts'], 1)
+        await phone.cleanup.retry()
+        self.assertEqual(len(self.clears()), 1)
+        self.clear_now = 1030
+        await phone.cleanup.retry()
+        self.clear_now = 1150
+        await phone.cleanup.retry()
+        self.assertEqual(len(self.clears()), 3)
+        self.assertEqual(phone.cleanup.records[0]['attempts'], 3)
+        self.assertEqual(phone.cleanup.records[0]['expires'], 1600)
+
+    async def test_crash_after_terminal_save_before_clear_still_retains_identity(self):
+        await self.sync()
+        tag = self.controls()[0]['data']['tag']
+        await self.press(self.action('dismiss'))  # Worker has not run yet.
+        other = fixture.AlarmManager(self.hass)
+        other.store.data = deepcopy(self.manager.store.data)
+        await other.async_load()
+        other.phone_notifications.schedule = lambda: None
+        other.phone_notifications.cleanup.clock = lambda: self.clear_now
+        other.phone_notifications.dirty = True
+        await other.phone_notifications._work()
+        self.assertEqual(len(self.clears()), 1)
+        self.assertEqual(self.clears()[0]['data']['tag'], tag)
+
+    async def test_deleted_alarm_and_empty_registry_do_not_drop_pending_cleanup(self):
+        await self.sync()
+        tag = self.controls()[0]['data']['tag']
+        await self.press(self.action('dismiss'))
+        await self.manager.async_delete(self.alarm['id'], self.manager.revision)
+        other = fixture.AlarmManager(self.hass)
+        other.store.data = deepcopy(self.manager.store.data)
+        await other.async_load()
+        phone = other.phone_notifications
+        phone.cleanup.clock = lambda: self.clear_now
+        self.assertFalse(other.alarms)
+        self.assertFalse(other.runs)
+        phone.schedule()
+        await phone.task
+        self.assertEqual(len(self.clears()), 1)
+        self.assertEqual(self.clears()[0]['data']['tag'], tag)
+        self.assertTrue(phone.cleanup.records)
+
+    async def test_new_occurrence_is_never_cleared_by_old_retry(self):
+        await self.sync()
+        old_tag = self.controls()[0]['data']['tag']
+        await self.press(self.action('dismiss'))
+        await self.sync()
+        self.manager.runs[self.alarm['id']] = fixture.run_at(datetime.now(timezone.utc) + timedelta(days=1))
+        await self.sync()
+        new_tag = self.controls()[-1]['data']['tag']
+        self.assertNotEqual(old_tag, new_tag)
+        self.clear_now = 1030
+        await self.phone.cleanup.retry()
+        self.assertEqual(len(self.clears()), 2)
+        self.assertTrue(all(row['data']['tag'] == old_tag for row in self.clears()))
+        self.assertEqual(self.manager.runs[self.alarm['id']]['status'], 'ringing')
+
+    async def test_old_phone_retry_never_targets_replacement_phone(self):
+        await self.sync()
+        self.alarm['phone_service'] = 'notify.mobile_app_replacement'
+        await self.sync()
+        self.clear_now = 1030
+        await self.phone.cleanup.retry()
+        clears = [(service, data) for domain, service, data, kwargs in self.hass.services.calls
+                  if data.get('message') == 'clear_notification']
+        self.assertEqual(len(clears), 2)
+        self.assertTrue(all(service == 'mobile_app_phone' for service, _ in clears))
+        self.assertEqual(self.run['phone_target'], 'notify.mobile_app_replacement')
+
+    async def test_reactivated_same_phone_identity_suppresses_pending_clear(self):
+        await self.sync()
+        self.alarm['phone_service'] = 'notify.mobile_app_replacement'
+        await self.sync()
+        self.alarm['phone_service'] = 'notify.mobile_app_phone'
+        await self.sync()
+        before = sum(service == 'mobile_app_phone' and data.get('message') == 'clear_notification'
+                     for domain, service, data, kwargs in self.hass.services.calls)
+        self.clear_now = 1030
+        await self.phone.cleanup.retry()
+        after = sum(service == 'mobile_app_phone' and data.get('message') == 'clear_notification'
+                    for domain, service, data, kwargs in self.hass.services.calls)
+        self.assertEqual(after, before)
+
+    async def test_clear_guard_is_rechecked_after_persistence_await(self):
+        await self.sync()
+        self.run['status'] = 'dismissed'
+        original = self.manager.store.async_save
+        async def reactivate(data):
+            await original(data)
+            self.run['status'] = 'ringing'
+        with patch.object(self.manager.store, 'async_save', side_effect=reactivate):
+            await self.sync()
+        self.assertFalse(self.clears())
+        self.assertTrue(self.run['phone_target'])
+        self.assertTrue(self.run['phone_dismiss_token'])
+
+    async def test_cancelled_uncertain_clear_keeps_persisted_attempt_without_burst_retry(self):
+        await self.sync()
+        await self.press(self.action('dismiss'))
+        entered = asyncio.Event()
+        async def pending(domain, service, data):
+            if data['message'] == 'clear_notification':
+                entered.set()
+                await asyncio.Event().wait()
+        self.hass.services.handler = pending
+        task = asyncio.create_task(self.sync())
+        await asyncio.wait_for(entered.wait(), 1)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(self.manager.store.data['phone_notifications'][0]['attempts'], 1)
+        self.hass.services.handler = None
+        await self.sync()
+        self.assertEqual(len(self.clears()), 1)
+        self.clear_now = 1030
+        await self.phone.cleanup.retry()
+        self.assertEqual(len(self.clears()), 2)
+
+    async def test_delayed_tick_does_not_catch_up_multiple_clear_attempts(self):
+        await self.sync()
+        await self.press(self.action('dismiss'))
+        await self.sync()
+        self.clear_now = 1400
+        await self.phone.cleanup.retry()
+        await self.phone.cleanup.retry()
+        self.assertEqual(len(self.clears()), 2)
+        self.assertEqual(self.phone.cleanup.records[0]['next_at'], 1520)
+        self.clear_now = 1700
+        await self.phone.cleanup.retry()
+        self.assertEqual(len(self.clears()), 2)  # Expired instead of another late send.
+
+    async def test_cleanup_records_are_private_and_legacy_data_loads_without_rewrite(self):
+        await self.sync()
+        self.assertNotIn('phone_notifications', self.manager.snapshot())
+        saved = deepcopy(self.manager.store.data)
+        saved.pop('phone_notifications')
+        other = fixture.AlarmManager(self.hass)
+        other.store.data = deepcopy(saved)
+        await other.async_load()
+        self.assertFalse(other.phone_notifications.cleanup.records)
+        self.assertEqual(other.store.data, saved)
+        other.phone_notifications.schedule = lambda: None
+        other.phone_notifications.cleanup.clock = lambda: self.clear_now
+        other.runs[self.alarm['id']]['status'] = 'dismissed'
+        await other.phone_notifications._sync(self.alarm['id'])
+        self.assertEqual(len(self.clears()), 1)
+
+    async def test_invalid_cleanup_storage_is_rejected_without_overwriting(self):
+        await self.sync()
+        saved = deepcopy(self.manager.store.data)
+        record = saved['phone_notifications'][0]
+        bad = [None, {}, [record, record], [{**record, 'attempts': True}],
+               [{**record, 'attempts': 4}], [{**record, 'next_at': float('nan')}],
+               [{**record, 'target': 'notify.everyone'}], [{**record, 'tag': 'wrong-tag'}],
+               [{**record, 'alarm_id': 'not-an-alarm'}], [{**record, 'alarm_id': []}],
+               [{**record, 'extra': 'unexpected'}], [record] * 401]
+        for records in bad:
+            with self.subTest(records=records):
+                other = fixture.AlarmManager(self.hass)
+                other.store.data = {**deepcopy(saved), 'phone_notifications': records}
+                before = deepcopy(other.store.data)
+                with self.assertRaises(fixture.HAError):
+                    await other.async_load()
+                self.assertEqual(other.store.data, before)
+
+    async def test_publication_failure_rolls_back_identity_ledger_too(self):
+        self.manager.store.fail = True
+        with self.assertRaises(OSError):
+            await self.sync()
+        self.assertFalse(self.phone.cleanup.records)
+        self.assertFalse(self.messages())
+
+    async def test_clock_rollback_and_shutdown_do_not_spend_extra_clear_attempts(self):
+        await self.sync()
+        await self.press(self.action('dismiss'))
+        await self.sync()
+        self.clear_now = 900
+        await self.phone.cleanup.retry()
+        self.assertEqual(len(self.clears()), 1)
+        self.manager.closed = True
+        self.clear_now = 1030
+        await self.phone.cleanup.retry()
+        self.assertEqual(len(self.clears()), 1)
+        self.assertEqual(self.phone.cleanup.records[0]['attempts'], 1)
+
+    async def test_identity_capacity_refuses_publication_without_evicting_other_records(self):
+        cleanup_module = fixture.load('notification_cleanup')
+        with patch.object(cleanup_module, 'MAX_RECORDS', 0):
+            with self.assertRaises(fixture.model.AlarmError):
+                await self.sync()
+        self.assertFalse(self.messages())
+        self.assertFalse(self.phone.cleanup.records)
+        self.assertNotIn('phone_token', self.run)
+
+    async def test_uncertain_initial_push_keeps_identity_for_terminal_cleanup(self):
+        async def uncertain(domain, service, data):
+            raise OSError('push accepted but reply lost')
+        self.hass.services.handler = uncertain
+        with self.assertRaises(OSError):
+            await self.sync()
+        tag = self.controls()[0]['data']['tag']
+        self.assertTrue(self.run['phone_target'])
+        self.assertEqual(len(self.phone.cleanup.records), 1)
+        self.run['status'] = 'dismissed'
+        self.hass.services.handler = None
+        await self.sync()
+        self.assertEqual(self.clears()[0]['data']['tag'], tag)
+
+    async def test_repeated_clear_calls_do_not_reset_exhausted_occurrence_budget(self):
+        await self.sync()
+        tag = self.controls()[0]['data']['tag']
+        await self.press(self.action('dismiss'))
+        await self.sync()
+        for now in (1030, 1150):
+            self.clear_now = now
+            await self.phone.cleanup.retry()
+        for _ in range(4):
+            await self.phone._clear(self.alarm['id'], self.alarm['phone_service'], tag)
+        self.assertEqual(len(self.clears()), 3)
+        self.assertEqual(self.phone.cleanup.records[0]['attempts'], 3)
+
+    async def test_expired_failed_cleanup_releases_record_and_its_warning_without_sending(self):
+        await self.sync()
+        async def offline(domain, service, data):
+            raise OSError('offline')
+        self.hass.services.handler = offline
+        self.run['status'] = 'dismissed'
+        await self.sync()
+        self.assertTrue(any(key.startswith('phone_clear:') for key in self.manager.warnings))
+        self.clear_now = 1600
+        await self.phone.cleanup.retry()
+        self.assertEqual(len(self.clears()), 1)
+        self.assertFalse(self.phone.cleanup.records)
+        self.assertFalse(any(key.startswith('phone_clear:') for key in self.manager.warnings))
 
     async def test_simultaneous_duplicate_snooze_actions_only_apply_once(self):
         await self.sync()

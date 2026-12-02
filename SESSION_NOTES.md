@@ -64,3 +64,8 @@
 - Verified HA+app backup `c957c25c` and two-file rollback copy `/data/v2/cache/opencode/household_alarms-before-9afed6a-20261201T102643Z`. The user updated MA after the tool's store refresh was unauthorized; verified `.4` running and made no extra MA restart.
 - Deployed only notification/card code, verified 18 runtime code/manifest files and passed configuration validation. Issued one approved Core restart, did not retry its 502, and verified RUNNING/integration load after 70 seconds with two enabled alarms, none active and Bedroom Speaker idle.
 - Visually checked the live card at phone/desktop widths. Preserved historical error details, left unrelated startup/Plex warnings alone and played no test audio; Alexa silence and audible recovery acceptance remained unresolved.
+
+## 2026-12-02 — audible diagnostics and source-only phone cleanup
+- Confirmed another silent-ringing report with one song stream ending at 07:04:47 and stale MA playing state. Dismissed only Dan work with approval; the user heard both the direct Alexa spoken test and one MA announcement chime requested at 30%. Initial scheduled-song audibility remained uncertain.
+- Confirmed zero active alarms while the phone retained stale Ringing controls. Added a private persisted occurrence/phone cleanup ledger, urgent clears and three bounded attempts with expiry, restart/deletion safety and pre-dispatch active-identity guards.
+- Passed 421 native-environment project tests with zero skips and 210/210/209/209 browser checks. Left the cleanup source uncommitted/unpushed and undeployed; sent no further audio or clear commands and made no live file changes, updates or restarts during source preparation. The original scheduled playback fault remained unresolved.

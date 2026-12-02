@@ -87,11 +87,13 @@ class AlarmManager:
                 if type(run["cycles"]) is not int or run["cycles"] < 0:
                     raise ValueError
                 self.runs[alarm_id] = run
+            self.phone_notifications.cleanup.restore(data.get("phone_notifications", []))
         except (KeyError, TypeError, ValueError) as err:
             raise HomeAssistantError("HA-AlarmClock saved data is invalid; it has not been overwritten") from err
 
     def _data(self):
-        return {"alarms": list(self.alarms.values()), "runs": self.runs, "revision": self.revision}
+        return {"alarms": list(self.alarms.values()), "runs": self.runs, "revision": self.revision,
+                "phone_notifications": self.phone_notifications.cleanup.records}
 
     async def _save(self):
         # Call under the manager lock. Save before issuing new device commands.

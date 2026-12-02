@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
-import hashlib
 import html
 import re
 from time import monotonic
@@ -13,6 +12,7 @@ import uuid
 from homeassistant.util import dt as dt_util
 
 from .model import AlarmError, snooze_until
+from .notification_cleanup import NotificationCleanup, tag_for
 
 PREFIX = "HOUSEHOLD_ALARM"
 ACTIVE = {"ringing", "snoozed"}
@@ -43,11 +43,6 @@ def can_snooze(alarm, run):
         return False
 
 
-def tag_for(alarm_id, run):
-    occurrence = hashlib.sha256(run["started"].encode()).hexdigest()[:16]
-    return f"household_alarms:{alarm_id}:{occurrence}"
-
-
 class AlarmNotifications:
     """Serialize occurrence-scoped Dismiss/Sleep in and phase-scoped Snooze.
 
@@ -64,11 +59,13 @@ class AlarmNotifications:
         self.last = {}
         self.shown = {}
         self.retry_after = {}
+        self.cleanup = NotificationCleanup(manager, self._send)
+        self.cleanup_retry_after = 0
 
     def schedule(self):
         if self.manager.closed:
             return
-        if not self.shown and not any(a.get("phone_enabled") for a in self.manager.alarms.values()) and not any(r.get("phone_target") for r in self.manager.runs.values()):
+        if not self.shown and not self.cleanup.records and not any(a.get("phone_enabled") for a in self.manager.alarms.values()) and not any(r.get("phone_target") for r in self.manager.runs.values()):
             return
         self.dirty = True
         if self.task is None or self.task.done():
@@ -89,6 +86,20 @@ class AlarmNotifications:
                     self.retry_after[alarm_id] = self.clock() + 30
                     self.manager.warnings[f"phone:{alarm_id}"] = "Phone alarm controls could not be sent or cleared. Speaker playback is unchanged; check the Companion app and phone."
                     self.manager.changed()
+            if self.clock() >= self.cleanup_retry_after:
+                try:
+                    await self.cleanup.retry()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    self.cleanup_retry_after = self.clock() + 30
+                    warning = "Phone notification cleanup could not be saved. Check Home Assistant storage and the phone."
+                    if self.manager.warnings.get("phone:cleanup") != warning:
+                        self.manager.warnings["phone:cleanup"] = warning
+                        self.manager.changed()
+                else:
+                    if self.manager.warnings.pop("phone:cleanup", None) is not None:
+                        self.manager.changed()
 
     async def _persist(self, alarm_id, run, **values):
         async with self.manager.lock:
@@ -96,12 +107,16 @@ class AlarmNotifications:
                 self.dirty = True
                 return False
             previous = deepcopy(run)
+            previous_cleanup = deepcopy(self.cleanup.records)
             run.update(values)
             try:
+                if values.get("phone_target"):
+                    self.cleanup.remember(alarm_id, values["phone_target"], tag_for(alarm_id, run))
                 await self.manager._save()
             except BaseException:
                 run.clear()
                 run.update(previous)
+                self.cleanup.records = previous_cleanup
                 raise
         return True
 
@@ -110,8 +125,8 @@ class AlarmNotifications:
             raise AlarmError("Select one Companion app phone for alarm controls")
         await self.manager._call("notify", service.split(".", 1)[1], data, timeout=15)
 
-    async def _clear(self, service, tag):
-        await self._send(service, {"message": "clear_notification", "data": {"tag": tag}})
+    async def _clear(self, alarm_id, service, tag):
+        await self.cleanup.clear(alarm_id, service, tag)
 
     async def _sync(self, alarm_id):
         alarm = self.manager.alarms.get(alarm_id)
@@ -121,18 +136,21 @@ class AlarmNotifications:
         tag = tag_for(alarm_id, run) if run else None
         previous = self.shown.get(alarm_id)
         if previous and (not active or previous != (target, tag)):
-            await self._clear(*previous)
+            await self._clear(alarm_id, *previous)
             self.shown.pop(alarm_id, None)
             self.last.pop(alarm_id, None)
         if not active:
             if run and run.get("phone_target"):
                 if previous != (run["phone_target"], tag):
-                    await self._clear(run["phone_target"], tag)
+                    await self._clear(alarm_id, run["phone_target"], tag)
+                if alarm and alarm.get("phone_enabled") and run["status"] in ACTIVE:
+                    self.dirty = True
+                    return
                 await self._persist(alarm_id, run, phone_target="", phone_token="",
                                     phone_dismiss_token="", phone_sleep_in_token="")
             return
         if run.get("phone_target") and run["phone_target"] != target and previous != (run["phone_target"], tag):
-            await self._clear(run["phone_target"], tag)
+            await self._clear(alarm_id, run["phone_target"], tag)
         snooze = can_snooze(alarm, run)
         sleep_in = alarm["allow_sleep_in"] and alarm["mode"] != "school"
         failed = run["status"] == "ringing" and bool(run.get("error") or run.get("music_blocked"))
