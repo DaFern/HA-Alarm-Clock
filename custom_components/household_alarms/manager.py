@@ -366,6 +366,10 @@ class AlarmManager:
             except Exception:
                 self.runs[alarm_id] = previous
                 raise
+            # The terminal state is durable. Clear the phone card independently
+            # of waiting for the speaker worker and its queue cleanup.
+            if action in ('dismiss', 'sleep_in'):
+                self.phone_notifications.schedule()
             task = self.tasks.get(alarm_id)
             # A music worker may dismiss its own confirmed paused run. It must
             # finish the normal guarded cleanup, not cancel/await itself.
