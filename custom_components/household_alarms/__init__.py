@@ -85,6 +85,10 @@ async def async_setup_entry(hass, entry):
     else:
         entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, start))
     entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, manager.async_shutdown_event))
+    from .voice_snooze import async_register_voice_snooze
+    unregister = await async_register_voice_snooze(hass, manager)
+    if unregister is not None:
+        entry.async_on_unload(unregister)
     return True
 
 

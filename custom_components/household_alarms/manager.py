@@ -336,8 +336,22 @@ class AlarmManager:
                 raise
         self.changed()
 
-    async def async_action(self, alarm_id, action, *, phone_token=None, expected_music_run=None):
+    async def async_snooze_speaker(self, speaker):
+        """Snooze one ringing run on an explicitly trusted speaker."""
+        if not isinstance(speaker, str) or not speaker.startswith("media_player."):
+            raise AlarmError("Specify a media player")
+        return await self.async_action(None, "snooze", voice_speaker=speaker)
+    async def async_action(self, alarm_id, action, *, phone_token=None, expected_music_run=None,
+                           voice_speaker=None):
         async with self.lock:
+            if voice_speaker is not None:
+                if action != "snooze" or alarm_id is not None or phone_token is not None or expected_music_run is not None:
+                    raise AlarmError("Invalid speaker snooze")
+                matches = [entry for entry in self.active_alarms(speaker=voice_speaker)["alarms"]
+                           if entry["status"] == "ringing"]
+                if len(matches) != 1:
+                    raise AlarmError("Exactly one alarm must be ringing on this speaker")
+                alarm_id = matches[0]["id"]
             alarm = self.alarms.get(alarm_id)
             run = self.runs.get(alarm_id)
             if expected_music_run is not None:
@@ -359,7 +373,21 @@ class AlarmManager:
                     raise AlarmError("This alarm cannot be snoozed now")
             previous = deepcopy(run)
             if action == "snooze":
-                wake = snooze_until(alarm, run, dt_util.now())
+                if voice_speaker is not None:
+                    now = dt_util.now()
+                    started = datetime.fromisoformat(run["started"]).astimezone(now.tzinfo)
+                    next_ring = datetime.fromisoformat(run["next_ring"])
+                    if not alarm.get("enabled", True) or started.date() != now.date() or run.get("music_blocked"):
+                        raise AlarmError("No current ringing alarm on this speaker")
+                    if now.timestamp() - next_ring.timestamp() > 60:
+                        task = self.tasks.get(alarm_id)
+                        observed = self.hass.states.get(voice_speaker)
+                        if task is None or task.done() or not observed or observed.state != "playing":
+                            raise AlarmError("No current ringing alarm on this speaker")
+                    if run.get("escalated"):
+                        raise AlarmError("This alarm cannot be snoozed now")
+                snooze_settings = {**alarm, "snooze_minutes": 5} if voice_speaker is not None else alarm
+                wake = snooze_until(snooze_settings, run, dt_util.now())
                 run.update(status="snoozed", next_ring=wake.isoformat(), snoozes=run["snoozes"] + 1)
             elif action == "sleep_in":
                 if alarm["mode"] == "school" or not alarm["allow_sleep_in"]:

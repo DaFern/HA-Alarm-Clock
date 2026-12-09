@@ -779,6 +779,21 @@ class ScheduledMusicTests(unittest.IsolatedAsyncioTestCase):
         await self.manager._tick(datetime.now(timezone.utc))
         self.assertEqual(self.count('alarm_start'), 1)
 
+    async def test_passive_voice_pause_waits_for_snooze_without_dismiss_or_replay(self):
+        self.alarm['enabled'] = True
+        self.manager.voice_snooze_speakers = frozenset({self.alarm['speaker']})
+        self.state = 'paused'
+        self.hass.states.set(self.alarm['speaker'], 'paused')
+        await self.start()
+        self.manager.tasks[self.alarm['id']] = self.task
+        self.assertEqual(self.run['status'], 'ringing')
+        self.assertFalse(self.task.done())
+        self.assertEqual(self.count('alarm_control', 'replay'), 0)
+        self.assertEqual(self.count('alarm_control', 'stop'), 0)
+        await self.manager.async_snooze_speaker(self.alarm['speaker'])
+        self.assertEqual(self.run['status'], 'snoozed')
+        self.assertEqual(self.count('alarm_control', 'snooze'), 1)
+
     async def test_awake_pause_dismissal_preserves_other_alarms_and_never_changes_switch(self):
         other = fixture.model.validate(fixture.config(name='Other alarm'))
         self.manager.alarms[other['id']] = other
@@ -981,6 +996,7 @@ class ScheduledMusicTests(unittest.IsolatedAsyncioTestCase):
                         message='One briefing', tts_engine='ha/tts.piper')
                     await getattr(companion.host, action)('Kitchen')
                     self.alarm['bedtime_entity'] = 'input_boolean.bedtime'
+                    self.manager.voice_snooze_speakers = frozenset({self.alarm['speaker']})
                     self.hass.states.set('input_boolean.bedtime', 'on')
                     self.run.clear()
                     self.run.update(fixture.run_at(datetime.now(timezone.utc)),

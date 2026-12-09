@@ -89,3 +89,8 @@
 ## 2026-12-09 — approved source publication review
 - Reviewed all 14 changed files for the approved combined commit/push on `main`, preserving the existing phone-cleanup commit and history.
 - Reran all 456 Python tests without skips and 219/219/218/218 browser checks; found no new lint findings or whitespace errors. Kept deployment, live voice-snooze reconciliation, companion/app updates and physical acceptance pending; changed no live files or device behavior.
+
+## 2026-12-09 — approved install preparation, waiting for store refresh
+- Published matching MA `.10` as app `1648785`/`d5ead72`, preserving every `.9` overlay; native amd64/arm64 CI `48261125966` passed after exact `.9` test-fixture alignment.
+- Reconciled live voice-snooze code into source without reading its private configuration; passed all 465 project tests and focused lint. Verified completed HA+MA backup `41279b7a` and code-only rollback copy `/data/v2/cache/opencode/household_alarms-before-sleep-aware-20261209T082554Z`.
+- The supported app-store refresh was unauthorized, so left MA `.9` running and live HA files untouched. Left manual store refresh, the approved `.10` update/app restart and HA staging pending; issued no Core restart or live feature test.

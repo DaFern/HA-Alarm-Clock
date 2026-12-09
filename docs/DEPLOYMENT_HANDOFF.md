@@ -1,5 +1,44 @@
 # Morning handoff — 2026-11-18
 
+## 2026-12-09 — installation preparation; manual store refresh pending
+
+- The user approved staging the HA changes for their own Core restart, then
+  approved publishing/installing the required MA update and its app restart.
+  Core restart remains the user's action; none was issued here.
+- The running app was `.9`, not `.4`. Its public build inputs lacked
+  `sleep_aware_replay`. Published app `.10` in
+  `DaFern/music-assistant-alarm-clock-app` as `1648785`, followed by test-fixture
+  alignment `d5ead72`. Added one complete-input/output-hash-guarded final build
+  step after every `.9` overlay rather than replacing chapter/verified-stop,
+  Autoplay, lost-flow or Plex/Alexa changes. The immutable base, slug, options
+  and data layout stayed unchanged. The final controller hash is
+  `54cfb163d048775e1f4b965dd6f84fe21ba3d0f93d457cd5c8996dc3b9008c60`.
+- Native CI `48261125966` passed amd64 and arm64 builds, installer/source proofs,
+  chapter tests, alarm regressions, recovery coexistence and strict installed
+  alarm-template parity against HA source `a04addd`. The first run
+  `48260669913` built successfully but exposed stale `.9` coexistence fixtures;
+  the follow-up recorded deferred verification without timers and applied the
+  exact reviewed `.9` mapper edits to the expected fixture, retaining all checks.
+- Reconciled the existing live voice-snooze adapter into project source.
+  `__init__.py` and `voice_snooze.py` remained byte-identical to their live
+  versions; the manager's trusted-speaker routing/five-minute snooze and the
+  music worker's passive voice-pause guard were preserved around the new sleep
+  controls. Read no private snooze configuration or key. All 465 project tests
+  passed without skips in the isolated MA-native environment; focused lint
+  passed, including nine new preservation regressions.
+- HA+dedicated-MA backup `41279b7a` completed successfully after its service
+  response timed out; no duplicate backup was submitted. It is not password
+  protected. Code-only rollback copies and source hashes are at
+  `/data/v2/cache/opencode/household_alarms-before-sleep-aware-20261209T082554Z`.
+- The supported `hab app refresh` returned `unauthorized`. Do not bypass this
+  through shell credentials or raw Supervisor APIs. A manual Apps store refresh
+  is required so `.10` becomes available; then install the approved dedicated
+  app update, inspect its actual outcome and readiness, and only afterward
+  deploy the merged HA manager/music/model/notification/card files.
+  No live HA files were changed, no app update/restart was submitted and no
+  physical playback/notification feature test was performed during this step.
+  `.9` was still started at the last inspection.
+
 ## 2026-12-09 — stable-awake automatic dismissal (source only)
 
 - Investigated the reported self-stopping Dan work alarm read-only. The alarm

@@ -365,7 +365,8 @@ class AlarmMusic:
                     continue
                 speaker = self.manager.hass.states.get(self.alarm["speaker"])
                 confirmed_pause = state["owned"] and state.get("state") == "paused" and speaker and speaker.state == "paused"
-                if ((state.get("dismiss_requested") is True or confirmed_pause)
+                passive_voice_pause = confirmed_pause and self.alarm["speaker"] in getattr(self.manager, "voice_snooze_speakers", ())
+                if ((state.get("dismiss_requested") is True or (confirmed_pause and not passive_voice_pause))
                         and self.server_resolver(self.manager.hass, self.alarm["speaker"]) == self.alarm["music_server"]):
                     # Explicit run-scoped companion intent survives ownership
                     # release. The legacy pause path still requires ownership
@@ -389,6 +390,9 @@ class AlarmMusic:
                     await self._persist(music_blocked=True, error="Music playback changed elsewhere. Other audio was left alone; dismiss this alarm to finish.")
                     await self.restore_queue_modes()
                     return
+                if passive_voice_pause:
+                    await asyncio.sleep(2)
+                    continue
                 warning = await ramp.tick()
                 if ramp.suspended and not self.run.get("music_ramp_suspended"):
                     await self._persist(music_ramp_suspended=True)
