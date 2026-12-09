@@ -94,3 +94,8 @@
 - Published matching MA `.10` as app `1648785`/`d5ead72`, preserving every `.9` overlay; native amd64/arm64 CI `48261125966` passed after exact `.9` test-fixture alignment.
 - Reconciled live voice-snooze code into source without reading its private configuration; passed all 465 project tests and focused lint. Verified completed HA+MA backup `41279b7a` and code-only rollback copy `/data/v2/cache/opencode/household_alarms-before-sleep-aware-20261209T082554Z`.
 - The supported app-store refresh was unauthorized, so left MA `.9` running and live HA files untouched. Left manual store refresh, the approved `.10` update/app restart and HA staging pending; issued no Core restart or live feature test.
+
+## 2026-12-09 — MA updated and HA staged for the user's restart
+- Installed the approved MA `.10` update once after the user's manual store refresh; verified Supervisor reported started/.10 and the bedroom MA entity reconnected idle. Did not retry the missing update-progress job or stale HA update metadata.
+- Preserved the live webhook dependency as source `5159a26`; passed 466 tests. Staged the five changed HA files and verified all 20 runtime code/manifest files against source, with voice snooze preserved, successful compilation/JSON checks and valid HA configuration.
+- Left Core restart to the user, with new HA runtime activation/visual and physical acceptance pending. Changed no alarm settings/YAML/private snooze config and triggered no audio or notification-feature test; left unrelated Plex Connect startup errors alone.

@@ -1,5 +1,39 @@
 # Morning handoff — 2026-11-18
 
+## 2026-12-09 — MA .10 installed; HA saved pending manual Core restart
+
+- After the user refreshed the store, its update entity advertised `.10`.
+  Confirmed zero active alarms and no MA entities reporting Playing, then
+  submitted the approved dedicated-app update once. Reused completed backup
+  `41279b7a`; did not request a duplicate backup or restart Core.
+- The update-progress lookup for job `c8ebe7fba27a4da59f8481d67bdd4134` returned
+  404. Inspected state instead of retrying: Supervisor reported
+  `2.10.14-alarmclock.10`, started, with unchanged visible options; the Bedroom
+  MA entity was available/idle after reconnection. HA's update entity still
+  displayed the older installed version at the last check, so its stale
+  metadata was not treated as a reason to submit another update.
+- The MA startup log window contained Plex Connect duplicate-port/runner
+  errors. Left those unrelated provider errors alone; app started is not a
+  claim of clean readiness of every Plex instance. The native build/source
+  verification evidence remains CI `48261125966` at app commit `d5ead72`.
+- Preserved the live manifest's explicit `webhook` dependency in source
+  `5159a26` and added a regression. The merged source passed all 466 tests
+  without skips in the isolated MA-native environment. The receiver and
+  registration remained byte-identical to their saved live originals; private
+  snooze settings/keys were not read or changed.
+- Rechecked the original code rollback hashes before installation, then saved
+  exactly five live files: `manager.py`, `model.py`, `music.py`,
+  `notifications.py` and `frontend/household-alarms-card.js`. All 20 runtime
+  Python/JavaScript/manifest files matched committed source `5159a26` afterward.
+  Python compilation, JSON parsing and full HA configuration validation passed.
+  Alarm settings, YAML automations, storage and other projects were untouched.
+- **Saved, pending manual Core restart.** No Core restart/reload was issued.
+  Runtime loading of the new HA Python logic and live visual/behavioral
+  acceptance have not yet been verified. The user should restart Core, then
+  refresh the HA app/dashboard. Allow at least 60 seconds after their restart
+  before recovery checks. No alarm, audio or notification-feature test was
+  triggered; the earlier scheduled-audio fault is not claimed resolved.
+
 ## 2026-12-09 — installation preparation; manual store refresh pending
 
 - The user approved staging the HA changes for their own Core restart, then
