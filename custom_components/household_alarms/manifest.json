@@ -5,7 +5,7 @@
   "config_flow": true,
   "documentation": "https://developers.home-assistant.io/docs/creating_integration_manifest/",
   "codeowners": [],
-  "dependencies": ["assist_pipeline", "frontend", "http", "lovelace", "media_source", "websocket_api"],
+  "dependencies": ["assist_pipeline", "frontend", "http", "lovelace", "media_source", "webhook", "websocket_api"],
   "after_dependencies": ["conversation", "tts", "weather", "calendar", "alexa_media", "music_assistant"],
   "requirements": [],
   "integration_type": "service",

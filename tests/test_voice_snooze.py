@@ -3,6 +3,7 @@
 import asyncio
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+import json
 import unittest
 from unittest.mock import patch
 
@@ -104,6 +105,10 @@ class SpeakerSnoozeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(fixture.model.AlarmError):
             await self.manager.async_action(None, "dismiss", voice_speaker=self.alarm["speaker"])
         self.assertEqual(self.run, before)
+
+    async def test_voice_receiver_keeps_its_explicit_webhook_dependency(self):
+        manifest = json.loads((fixture.ROOT / "manifest.json").read_text())
+        self.assertIn("webhook", manifest["dependencies"])
 
 
 if __name__ == "__main__":
