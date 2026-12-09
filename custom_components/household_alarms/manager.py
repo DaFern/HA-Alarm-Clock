@@ -27,6 +27,7 @@ from .model import (
 
 _LOGGER = logging.getLogger(__name__)
 ACTIVE = {"ringing", "snoozed"}
+AWAKE_CONFIRM_SECONDS = 30
 
 
 class AlarmManager:
@@ -124,6 +125,19 @@ class AlarmManager:
                 "speaker": alarm["speaker"], "speaker_members": members, "status": run["status"],
                 "snoozes": run["snoozes"], "next_ring": run["next_ring"], "deadline": alarm["deadline"]})
         return {"count": len(result), "alarms": result}
+
+    def asleep(self, alarm):
+        """Only an explicit on state blocks dismissal; never change the helper."""
+        state = self.hass.states.get(alarm["bedtime_entity"]) if alarm["bedtime_entity"] else None
+        return state is not None and state.state == "on"
+
+    def _awake_for_auto_dismiss(self, alarm, now):
+        """Use HA's transition time so off/on flickers between ticks reset the wait."""
+        state = self.hass.states.get(alarm["bedtime_entity"]) if alarm["bedtime_entity"] else None
+        changed = getattr(state, "last_changed", None)
+        return bool(state and state.state == "off" and isinstance(changed, datetime)
+                    and changed.tzinfo is not None
+                    and now.timestamp() - changed.timestamp() >= AWAKE_CONFIRM_SECONDS)
 
     def snapshot(self):
         result = []
@@ -352,6 +366,10 @@ class AlarmManager:
                     raise AlarmError("Sleeping in is not allowed for this alarm")
                 run["status"] = "sleeping_in"
             elif action == "dismiss":
+                if self.asleep(alarm):
+                    if expected_music_run is not None:
+                        return False  # The music worker must replay this Stop, not finish.
+                    raise AlarmError("Your sleep switch still shows asleep. Mark yourself awake or choose Sleep in if it is allowed.")
                 run["status"] = "dismissed"
             else:
                 raise AlarmError("Unknown alarm action")
@@ -381,17 +399,6 @@ class AlarmManager:
             await asyncio.gather(task, return_exceptions=True)
         if alarm["music_enabled"] and run.get("music_attempt"):
             await AlarmMusic(self, alarm, run).stop()
-        if action == "dismiss" and alarm["bedtime_entity"] and alarm["clear_sleep_on_dismiss"]:
-            # Dismissal is already persisted and delivery cancelled. A helper failure
-            # must never undo it or allow a later repeat to start.
-            try:
-                state = self.hass.states.get(alarm["bedtime_entity"])
-                if not state or state.state in ("unknown", "unavailable"):
-                    raise AlarmError("Sleep switch is unavailable")
-                await self._call("input_boolean", "turn_off", {"entity_id": alarm["bedtime_entity"]})
-                self.warnings.pop(f"sleep:{alarm_id}", None)
-            except Exception:
-                self.warnings[f"sleep:{alarm_id}"] = "The alarm was stopped, but its sleep switch could not be turned off. Check the switch in Home Assistant."
         self.changed()
         self.hass.bus.async_fire(f"{DOMAIN}_{action}", {"alarm_id": alarm_id, "person": alarm["person"]})
         if action == "sleep_in":
@@ -530,8 +537,7 @@ class AlarmManager:
                             task.cancel()
                         changed = True
                         continue
-                    bedtime = self.hass.states.get(alarm["bedtime_entity"]) if alarm["bedtime_entity"] else None
-                    if bedtime and bedtime.state == "off":
+                    if self._awake_for_auto_dismiss(alarm, now):
                         run["status"] = "dismissed"
                         task = self.tasks.get(alarm_id)
                         if task:

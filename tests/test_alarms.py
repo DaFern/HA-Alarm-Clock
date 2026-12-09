@@ -116,13 +116,11 @@ class RuleTests(unittest.TestCase):
         alarm['snooze_enabled'] = False
         self.assertFalse(model.morning_message_due(alarm, run))
 
-    def test_sleep_dismissal_defaults_off_and_requires_linked_switch(self):
-        self.assertFalse(model.validate(config())["clear_sleep_on_dismiss"])
-        self.assertFalse(model.validate(config(clear_sleep_on_dismiss=True))["clear_sleep_on_dismiss"])
-        self.assertTrue(model.validate(config(clear_sleep_on_dismiss=True,
-            bedtime_entity="input_boolean.bedtime"))["clear_sleep_on_dismiss"])
-        with self.assertRaises(model.AlarmError):
-            model.validate(config(clear_sleep_on_dismiss="true"))
+    def test_retired_sleep_clear_option_is_ignored_not_exposed_or_reenabled(self):
+        self.assertNotIn("clear_sleep_on_dismiss", model.DEFAULTS)
+        for legacy in (True, False, "true"):
+            self.assertNotIn("clear_sleep_on_dismiss", model.validate(config(
+                clear_sleep_on_dismiss=legacy, bedtime_entity="input_boolean.bedtime")))
 
     def test_new_alarm_disabled(self):
         self.assertFalse(model.validate(config())["enabled"])
@@ -335,8 +333,13 @@ class FakeStates:
     def get(self, entity):
         return self.states.get(entity)
 
-    def set(self, entity, state="idle", **attributes):
-        self.states[entity] = types.SimpleNamespace(state=state, attributes=attributes)
+    def set(self, entity, state="idle", *, last_changed=None, **attributes):
+        previous = self.states.get(entity)
+        if last_changed is None:
+            last_changed = (previous.last_changed if previous and previous.state == state
+                            else datetime.now(timezone.utc))
+        self.states[entity] = types.SimpleNamespace(state=state, attributes=attributes,
+                                                  last_changed=last_changed)
 
 
 class FakeServices:
@@ -731,19 +734,20 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.manager.store.data["runs"][alarm_id]["status"], "dismissed")
         self.assertFalse(any(domain == "input_boolean" for domain, *_ in self.hass.services.calls))
 
-    async def test_existing_saved_alarm_defaults_to_no_switch_change(self):
+    async def test_existing_saved_alarm_ignores_retired_option_without_rewriting_storage(self):
         alarm_id = await self.create(bedtime_entity="input_boolean.bedtime")
         saved = deepcopy(self.manager.store.data)
-        saved["alarms"][0].pop("clear_sleep_on_dismiss")
+        saved["alarms"][0]["clear_sleep_on_dismiss"] = True
         other = AlarmManager(self.hass)
         other.store.data = saved
         await other.async_load()
-        self.assertFalse(other.alarms[alarm_id]["clear_sleep_on_dismiss"])
+        self.assertNotIn("clear_sleep_on_dismiss", other.alarms[alarm_id])
+        self.assertEqual(other.store.data, saved)
         self.assertEqual(other.alarms[alarm_id]["speaker"], "media_player.lottie")
         self.assertEqual(other.alarms[alarm_id]["weekdays"], [0, 1, 2, 3, 4])
 
-    async def test_dismiss_cancels_delivery_before_clearing_switch(self):
-        alarm_id = await self.create(bedtime_entity="input_boolean.bedtime", clear_sleep_on_dismiss=True)
+    async def test_blocked_dismiss_never_cancels_delivery_or_changes_sleep_switch(self):
+        alarm_id = await self.create(bedtime_entity="input_boolean.bedtime")
         self.hass.states.set("input_boolean.bedtime", "on")
         self.manager.runs[alarm_id] = run_at(self.now)
         started, cancelled = asyncio.Event(), asyncio.Event()
@@ -755,14 +759,16 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 cancelled.set()
         self.manager._spawn(self.manager.tasks, alarm_id, delivery())
         await started.wait()
-        async def turn_off(*args):
-            self.assertTrue(cancelled.is_set())
-        self.hass.services.handler = turn_off
-        await self.manager.async_action(alarm_id, "dismiss")
-        self.assertTrue(cancelled.is_set())
-        self.assertEqual(len(self.hass.services.calls), 1)
+        before = deepcopy(self.manager.runs[alarm_id])
+        saved = deepcopy(self.manager.store.data)
+        with self.assertRaisesRegex(model.AlarmError, "still shows asleep"):
+            await self.manager.async_action(alarm_id, "dismiss")
+        self.assertFalse(cancelled.is_set())
+        self.assertEqual(self.manager.runs[alarm_id], before)
+        self.assertEqual(self.manager.store.data, saved)
+        self.assertFalse(self.hass.services.calls)
 
-    async def test_dismissal_switch_option_for_ringing_and_snoozed_runs(self):
+    async def test_sleep_guard_blocks_ringing_and_snoozed_dismiss_even_with_retired_option(self):
         for status in ("ringing", "snoozed"):
             for enabled in (False, True):
                 with self.subTest(status=status, enabled=enabled):
@@ -770,48 +776,38 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                                 clear_sleep_on_dismiss=enabled)
                     self.hass.states.set("input_boolean.bedtime", "on")
                     self.manager.runs[alarm_id] = run_at(self.now, status=status)
-                    self.hass.services.calls.clear()
-                    async def turn_off(domain, service, data):
-                        self.assertEqual(self.manager.store.data["runs"][alarm_id]["status"], "dismissed")
-                        self.assertEqual((domain, service, data),
-                            ("input_boolean", "turn_off", {"entity_id": "input_boolean.bedtime"}))
-                        self.hass.states.set(data["entity_id"], "off")
-                    self.hass.services.handler = turn_off
-                    await self.manager.async_action(alarm_id, "dismiss")
-                    self.assertEqual(len(self.hass.services.calls), int(enabled))
-                    self.assertEqual(self.hass.states.get("input_boolean.bedtime").state,
-                                     "off" if enabled else "on")
+                    before = deepcopy(self.manager.runs[alarm_id])
+                    with self.assertRaises(model.AlarmError):
+                        await self.manager.async_action(alarm_id, "dismiss")
+                    self.assertEqual(self.manager.runs[alarm_id], before)
+                    self.assertEqual(self.hass.states.get("input_boolean.bedtime").state, "on")
+                    self.assertFalse(self.hass.services.calls)
 
-    async def test_switch_failure_never_undoes_dismissal_or_repeats(self):
-        alarm_id = await self.create(enabled=True, bedtime_entity="input_boolean.bedtime",
-                                    clear_sleep_on_dismiss=True)
-        self.hass.states.set("input_boolean.bedtime", "on")
+    async def test_awake_dismissal_never_calls_switch_or_repeats(self):
+        alarm_id = await self.create(enabled=True, bedtime_entity="input_boolean.bedtime")
+        self.hass.states.set("input_boolean.bedtime", "off")
         self.manager.runs[alarm_id] = run_at(self.now)
-        async def fail(*args):
-            raise HAError("Switch failed")
-        self.hass.services.handler = fail
         await self.manager.async_action(alarm_id, "dismiss")
         self.assertEqual(self.manager.store.data["runs"][alarm_id]["status"], "dismissed")
-        self.assertIn(f"sleep:{alarm_id}", self.manager.warnings)
+        self.assertFalse(self.hass.services.calls)
         self.manager._deliver = AsyncMock()
         await self.manager._tick(self.now + timedelta(minutes=1))
         self.manager._deliver.assert_not_called()
 
-    async def test_missing_or_unavailable_sleep_switch_warns_after_dismissal(self):
+    async def test_only_explicit_asleep_blocks_dismissal_not_missing_or_unavailable(self):
         for state in (None, "unknown", "unavailable"):
             with self.subTest(state=state):
-                alarm_id = await self.create(bedtime_entity="input_boolean.bedtime",
-                                            clear_sleep_on_dismiss=True)
+                alarm_id = await self.create(bedtime_entity="input_boolean.bedtime")
                 if state is not None:
                     self.hass.states.set("input_boolean.bedtime", state)
                 self.manager.runs[alarm_id] = run_at(self.now, status="snoozed")
                 await self.manager.async_action(alarm_id, "dismiss")
                 self.assertEqual(self.manager.store.data["runs"][alarm_id]["status"], "dismissed")
-                self.assertIn(f"sleep:{alarm_id}", self.manager.warnings)
+                self.assertFalse(self.hass.services.calls)
 
     async def test_failed_dismiss_save_never_changes_switch(self):
-        alarm_id = await self.create(bedtime_entity="input_boolean.bedtime", clear_sleep_on_dismiss=True)
-        self.hass.states.set("input_boolean.bedtime", "on")
+        alarm_id = await self.create(bedtime_entity="input_boolean.bedtime")
+        self.hass.states.set("input_boolean.bedtime", "off")
         self.manager.runs[alarm_id] = run_at(self.now)
         self.manager.store.fail = True
         with self.assertRaises(OSError):
@@ -819,25 +815,236 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.manager.runs[alarm_id]["status"], "ringing")
         self.assertFalse(self.hass.services.calls)
 
-    async def test_snooze_and_sleep_in_never_clear_switch_even_when_opted_in(self):
+    async def test_snooze_and_allowed_sleep_in_leave_asleep_switch_on(self):
         for action in ("snooze", "sleep_in"):
             with self.subTest(action=action):
                 alarm_id = await self.create(bedtime_entity="input_boolean.bedtime",
-                    clear_sleep_on_dismiss=True, allow_sleep_in=True, notify_enabled=False)
+                    allow_sleep_in=True, notify_enabled=False)
                 self.hass.states.set("input_boolean.bedtime", "on")
                 self.manager.runs[alarm_id] = run_at(self.now)
                 await self.manager.async_action(alarm_id, action)
                 self.assertFalse(self.hass.services.calls)
                 self.assertEqual(self.hass.states.get("input_boolean.bedtime").state, "on")
 
-    async def test_person_dismissal_uses_same_switch_option(self):
-        alarm_id = await self.create(bedtime_entity="input_boolean.bedtime", clear_sleep_on_dismiss=True)
+    async def test_person_dismissal_cannot_bypass_asleep_guard(self):
+        alarm_id = await self.create(bedtime_entity="input_boolean.bedtime")
         self.hass.states.set("input_boolean.bedtime", "on")
         self.manager.runs[alarm_id] = run_at(self.now, status="snoozed")
-        await self.manager.async_dismiss_person("Charlotte")
+        with self.assertRaises(model.AlarmError):
+            await self.manager.async_dismiss_person("Charlotte")
+        self.assertEqual(self.manager.runs[alarm_id]["status"], "snoozed")
+        self.assertFalse(self.hass.services.calls)
+
+    async def test_dismiss_guard_reads_sleep_state_after_waiting_for_lock(self):
+        alarm_id = await self.create(bedtime_entity="input_boolean.bedtime")
+        self.manager.runs[alarm_id] = run_at(self.now)
+        self.hass.states.set("input_boolean.bedtime", "off")
+        async with self.manager.lock:
+            task = asyncio.create_task(self.manager.async_action(alarm_id, "dismiss"))
+            await asyncio.sleep(0)
+            self.hass.states.set("input_boolean.bedtime", "on")
+        with self.assertRaises(model.AlarmError):
+            await task
+        self.assertEqual(self.manager.runs[alarm_id]["status"], "ringing")
+
+    async def test_sleep_in_permission_is_not_implied_by_asleep_guard(self):
+        for mode, allowed in (("weekdays", False), ("school", False)):
+            alarm_id = await self.create(bedtime_entity="input_boolean.bedtime",
+                mode=mode, allow_sleep_in=allowed, deadline="08:00")
+            self.hass.states.set("input_boolean.bedtime", "on")
+            self.manager.runs[alarm_id] = run_at(self.now)
+            with self.assertRaises(model.AlarmError):
+                await self.manager.async_action(alarm_id, "sleep_in")
+            self.assertEqual(self.manager.runs[alarm_id]["status"], "ringing")
+
+    async def _active_sleep_alarm(self, status="ringing", **settings):
+        alarm_id = await self.create(enabled=True, bedtime_entity="input_boolean.bedtime", **settings)
+        self.manager.runs[alarm_id] = run_at(self.now, status=status)
+        self.manager.runs[alarm_id]["next_ring"] = (self.now + timedelta(hours=1)).isoformat()
+        return alarm_id
+
+    async def test_automatic_dismiss_requires_full_thirty_seconds_for_ringing_and_snoozed(self):
+        for status in ("ringing", "snoozed"):
+            with self.subTest(status=status):
+                alarm_id = await self._active_sleep_alarm(status)
+                self.hass.states.set("input_boolean.bedtime", "off", last_changed=self.now)
+                for elapsed in (0, 10, 20, 29.999):
+                    await self.manager._tick(self.now + timedelta(seconds=elapsed))
+                    self.assertEqual(self.manager.runs[alarm_id]["status"], status)
+                await self.manager._tick(self.now + timedelta(seconds=30))
+                self.assertEqual(self.manager.runs[alarm_id]["status"], "dismissed")
+                self.assertEqual(self.manager.store.data["runs"][alarm_id]["status"], "dismissed")
+        self.assertFalse(self.hass.services.calls)
+
+    async def test_morning_subsecond_awake_glitch_does_not_dismiss_or_consume_phone_controls(self):
+        alarm_id = await self._active_sleep_alarm()
+        run = self.manager.runs[alarm_id]
+        run.update(phone_token="snooze", phone_dismiss_token="dismiss", phone_sleep_in_token="sleep_in")
+        before = deepcopy(run)
+        off = self.now.replace(second=29, microsecond=124758)
+        self.hass.states.set("input_boolean.bedtime", "off", last_changed=off)
+        await self.manager._tick(off.replace(microsecond=315247))
+        self.assertEqual(self.manager.runs[alarm_id], before)
+        self.hass.states.set("input_boolean.bedtime", "on",
+                             last_changed=off.replace(microsecond=466738))
+        await self.manager._tick(self.now + timedelta(seconds=40))
+        self.assertEqual(self.manager.runs[alarm_id], before)
+        second_off = self.now.replace(second=56, microsecond=548434)
+        self.hass.states.set("input_boolean.bedtime", "off", last_changed=second_off)
+        await self.manager._tick(second_off + timedelta(seconds=29.999))
+        self.assertEqual(self.manager.runs[alarm_id], before)
+        await self.manager._tick(second_off + timedelta(seconds=30))
+        self.assertEqual(run["status"], "dismissed")
+        self.assertNotEqual(run["phone_token"], "snooze")
+
+    async def test_off_on_off_between_scheduler_ticks_restarts_awake_window(self):
+        alarm_id = await self._active_sleep_alarm()
+        self.hass.states.set("input_boolean.bedtime", "off", last_changed=self.now)
+        await self.manager._tick(self.now + timedelta(seconds=20))
+        self.hass.states.set("input_boolean.bedtime", "on",
+                             last_changed=self.now + timedelta(seconds=21))
+        self.hass.states.set("input_boolean.bedtime", "off",
+                             last_changed=self.now + timedelta(seconds=22))
+        await self.manager._tick(self.now + timedelta(seconds=40))
+        self.assertEqual(self.manager.runs[alarm_id]["status"], "ringing")
+        await self.manager._tick(self.now + timedelta(seconds=52))
+        self.assertEqual(self.manager.runs[alarm_id]["status"], "dismissed")
+
+    async def test_unavailable_unknown_or_removed_helper_breaks_continuous_awake_period(self):
+        for state in ("unavailable", "unknown", None):
+            with self.subTest(state=state):
+                alarm_id = await self._active_sleep_alarm()
+                self.hass.states.set("input_boolean.bedtime", "off", last_changed=self.now)
+                await self.manager._tick(self.now + timedelta(seconds=20))
+                if state is None:
+                    self.hass.states.states.pop("input_boolean.bedtime")
+                else:
+                    self.hass.states.set("input_boolean.bedtime", state,
+                                         last_changed=self.now + timedelta(seconds=21))
+                await self.manager._tick(self.now + timedelta(seconds=40))
+                self.assertEqual(self.manager.runs[alarm_id]["status"], "ringing")
+                self.hass.states.set("input_boolean.bedtime", "off",
+                                     last_changed=self.now + timedelta(seconds=41))
+                await self.manager._tick(self.now + timedelta(seconds=60))
+                self.assertEqual(self.manager.runs[alarm_id]["status"], "ringing")
+                await self.manager._tick(self.now + timedelta(seconds=71))
+                self.assertEqual(self.manager.runs[alarm_id]["status"], "dismissed")
+
+    async def test_attribute_updates_and_repeated_off_reports_do_not_restart_awake_wait(self):
+        alarm_id = await self._active_sleep_alarm()
+        self.hass.states.set("input_boolean.bedtime", "off", last_changed=self.now)
+        self.hass.states.set("input_boolean.bedtime", "off", friendly_name="Renamed sleep helper")
+        state = self.hass.states.get("input_boolean.bedtime")
+        state.last_updated = self.now + timedelta(seconds=29)
+        state.last_reported = self.now + timedelta(seconds=29)
+        await self.manager._tick(self.now + timedelta(seconds=30))
+        self.assertEqual(self.manager.runs[alarm_id]["status"], "dismissed")
+
+    async def test_automatic_dismiss_waits_again_after_restart_with_fresh_restored_state(self):
+        alarm_id = await self._active_sleep_alarm()
+        self.hass.states.set("input_boolean.bedtime", "off", last_changed=self.now)
+        await self.manager._save()
+        other = AlarmManager(self.hass)
+        other.store.data = deepcopy(self.manager.store.data)
+        await other.async_load()
+        # HA's newly restored state cannot prove continuity through its downtime.
+        self.hass.states.set("input_boolean.bedtime", "off",
+                             last_changed=self.now + timedelta(seconds=20))
+        await other._tick(self.now + timedelta(seconds=30))
+        self.assertEqual(other.runs[alarm_id]["status"], "ringing")
+        await other._tick(self.now + timedelta(seconds=50))
+        self.assertEqual(other.runs[alarm_id]["status"], "dismissed")
+        self.assertNotIn("awake_since", other.runs[alarm_id])
+
+    async def test_automatic_dismiss_does_not_trust_missing_naive_or_future_transition_times(self):
+        alarm_id = await self._active_sleep_alarm()
+        for changed in (None, "2026-11-09T06:00:00Z", self.now.replace(tzinfo=None),
+                        self.now + timedelta(seconds=10)):
+            with self.subTest(changed=changed):
+                self.hass.states.states["input_boolean.bedtime"] = types.SimpleNamespace(
+                    state="off", last_changed=changed)
+                await self.manager._tick(self.now)
+                self.assertEqual(self.manager.runs[alarm_id]["status"], "ringing")
+        del self.hass.states.get("input_boolean.bedtime").last_changed
+        await self.manager._tick(self.now)
+        self.assertEqual(self.manager.runs[alarm_id]["status"], "ringing")
+
+    async def test_awake_window_uses_elapsed_seconds_across_dst_fallback(self):
+        alarm_id = await self._active_sleep_alarm()
+        alarm = self.manager.alarms[alarm_id]
+        london = ZoneInfo("Europe/London")
+        start = datetime(2026, 10, 25, 1, 59, 50, tzinfo=london, fold=0)
+        self.hass.states.set("input_boolean.bedtime", "off", last_changed=start)
+        before = datetime(2026, 10, 25, 1, 0, 19, 999999, tzinfo=london, fold=1)
+        after = datetime(2026, 10, 25, 1, 0, 20, tzinfo=london, fold=1)
+        self.assertFalse(self.manager._awake_for_auto_dismiss(alarm, before))
+        self.assertTrue(self.manager._awake_for_auto_dismiss(alarm, after))
+
+    async def test_delivery_is_not_cancelled_until_stable_awake_threshold(self):
+        alarm_id = await self._active_sleep_alarm()
+        self.hass.states.set("input_boolean.bedtime", "off", last_changed=self.now)
+        started, cancelled = asyncio.Event(), asyncio.Event()
+        async def delivery():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        self.manager._spawn(self.manager.tasks, alarm_id, delivery())
+        task = self.manager.tasks[alarm_id]
+        await started.wait()
+        await self.manager._tick(self.now + timedelta(seconds=29))
+        self.assertFalse(cancelled.is_set())
+        self.assertFalse(task.done())
+        await self.manager._tick(self.now + timedelta(seconds=30))
+        await asyncio.gather(task, return_exceptions=True)
+        self.assertTrue(cancelled.is_set())
         self.assertEqual(self.manager.store.data["runs"][alarm_id]["status"], "dismissed")
-        self.assertEqual(self.hass.services.calls[0][:3],
-            ("input_boolean", "turn_off", {"entity_id": "input_boolean.bedtime"}))
+
+    async def test_failed_stable_awake_save_rolls_back_run_and_can_retry(self):
+        alarm_id = await self._active_sleep_alarm()
+        self.hass.states.set("input_boolean.bedtime", "off", last_changed=self.now)
+        before = deepcopy(self.manager.runs[alarm_id])
+        self.manager.store.fail = True
+        await self.manager._tick(self.now + timedelta(seconds=29))
+        with self.assertRaises(OSError):
+            await self.manager._tick(self.now + timedelta(seconds=30))
+        self.assertEqual(self.manager.runs[alarm_id], before)
+        self.manager.store.fail = False
+        await self.manager._tick(self.now + timedelta(seconds=40))
+        self.assertEqual(self.manager.runs[alarm_id]["status"], "dismissed")
+
+    async def test_awake_confirmation_is_scoped_to_each_alarms_linked_helper(self):
+        first = await self._active_sleep_alarm()
+        second = await self.create(enabled=True, bedtime_entity="input_boolean.other")
+        self.manager.runs[second] = run_at(self.now)
+        self.hass.states.set("input_boolean.bedtime", "off",
+                             last_changed=self.now - timedelta(seconds=30))
+        self.hass.states.set("input_boolean.other", "off", last_changed=self.now)
+        await self.manager._tick(self.now)
+        self.assertEqual(self.manager.runs[first]["status"], "dismissed")
+        self.assertEqual(self.manager.runs[second]["status"], "ringing")
+
+    async def test_explicit_dismiss_does_not_wait_for_automatic_awake_confirmation(self):
+        alarm_id = await self._active_sleep_alarm()
+        self.hass.states.set("input_boolean.bedtime", "off", last_changed=self.now)
+        await self.manager.async_action(alarm_id, "dismiss")
+        self.assertEqual(self.manager.runs[alarm_id]["status"], "dismissed")
+        other = await self._active_sleep_alarm(allow_sleep_in=True)
+        self.hass.states.set("input_boolean.bedtime", "on", last_changed=self.now)
+        await self.manager.async_action(other, "sleep_in")
+        self.assertEqual(self.manager.runs[other]["status"], "sleeping_in")
+
+    async def test_normal_repeats_and_snooze_wake_continue_during_awake_confirmation(self):
+        self.manager._deliver = AsyncMock()
+        for status in ("ringing", "snoozed"):
+            alarm_id = await self._active_sleep_alarm(status)
+            self.manager.runs[alarm_id]["next_ring"] = (self.now + timedelta(seconds=10)).isoformat()
+            self.hass.states.set("input_boolean.bedtime", "off", last_changed=self.now)
+            await self.manager._tick(self.now + timedelta(seconds=10))
+            await self.settle()
+            self.assertEqual(self.manager.runs[alarm_id]["status"], "ringing")
+            self.manager._deliver.assert_any_await(alarm_id)
 
     async def test_calendar_failure_is_distinct_from_no_match_for_both_rules(self):
         for rule in ("block", "allow"):
@@ -1324,9 +1531,10 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         await self.manager._tick(self.now)
         self.manager._deliver.assert_not_called()
 
-    async def test_active_alarm_is_dismissed_when_linked_bedtime_clears(self):
+    async def test_active_alarm_is_dismissed_when_linked_bedtime_is_stably_clear(self):
         alarm_id = await self.create(enabled=True, bedtime_entity="input_boolean.bedtime")
-        self.hass.states.set("input_boolean.bedtime", "off")
+        self.hass.states.set("input_boolean.bedtime", "off",
+                             last_changed=self.now - timedelta(seconds=30))
         self.manager.runs[alarm_id] = run_at(self.now)
         await self.manager._tick(self.now)
         self.assertEqual(self.manager.runs[alarm_id]["status"], "dismissed")

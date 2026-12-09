@@ -45,7 +45,6 @@
   const defaults = { name: "New alarm", person: "", enabled: false, time: "07:00", mode: "weekdays", weekdays: [0,1,2,3,4], date: "", calendar: "", calendar_rule:'block',calendar_filters:'',calendar_days_custom:false,calendar_match_days:[], speaker: "", tone: "chime", start_volume:20, max_volume:60, volume_step:10, repeat_seconds:60, snooze_enabled:true, snooze_minutes:5, max_snoozes:3, deadline:"", allow_sleep_in:false, notify_enabled:false, notify_service:"", bedtime_entity:"", briefing_enabled:false, assistant_id:"", instructions:"Be brief and use supplied facts.", weather:"" };
   defaults.schedule_enabled=false; defaults.schedule_calendars=[];
   defaults.briefing_words=100; defaults.schedule_include=''; defaults.schedule_exclude='';
-  defaults.clear_sleep_on_dismiss=false;
   defaults.repeat_message_after_snooze=false;
   Object.assign(defaults,{music_enabled:false,music_track:'',music_track_name:'',music_server:'',music_gain:25,speech_delay:0});
   Object.assign(defaults,{phone_enabled:false,phone_service:'',phone_wake_screen:true});
@@ -299,10 +298,9 @@
     q('[data-section="sleep-switch"] summary').click(); await flush();
     test('sleep dismissal option is hidden without a switch', !q('[data-field="clear_sleep_on_dismiss"]'));
     await set('bedtime_entity','input_boolean.charlottes_bedtime');
-    test('sleep dismissal is opt-in', !q('[data-field="clear_sleep_on_dismiss"]').checked && q('[data-field="clear_sleep_on_dismiss"]').closest('label').textContent.includes('Turn off on dismissal'));
-    await set('clear_sleep_on_dismiss',true);
+    test('linked sleep switch explains dismissal protection without conflicting option', !q('[data-field="clear_sleep_on_dismiss"]') && q('#editor').textContent.includes('the alarm cannot be dismissed') && q('#editor').textContent.includes('Alarm controls never change this switch'));
     await set('bedtime_entity','');
-    test('unlinking sleep switch clears and hides dismissal option', !card._draft.clear_sleep_on_dismiss && !q('[data-field="clear_sleep_on_dismiss"]'));
+    test('unlinking sleep switch does not restore retired option', !('clear_sleep_on_dismiss' in card._draft) && !q('[data-field="clear_sleep_on_dismiss"]'));
     await mode('message','assistant');
     test('morning message selector offers Off, Simple greeting and Assistant-written', q('[data-mode-group="message"][aria-pressed="true"]').dataset.mode==='assistant' && ['Off','Simple greeting','Assistant-written'].every((label) => [...qAll('[data-mode-group="message"]')].some((button) => button.textContent===label)));
     test('assistant picker lists named pipelines, not conversation entities', [...q('[data-field="assistant_id"]').options].some((o) => o.value==='pipeline-jarvis' && o.textContent==='JARVIS morning voice') && ![...q('[data-field="assistant_id"]').options].some((o) => o.value==='conversation.jarvis'));
@@ -510,6 +508,27 @@
     test('clearing playback failure restores the normal ringing label', q('.alarm-heading .pill').textContent==='Ringing');
     data.alarms[0].allow_sleep_in=false; data.alarms[0].run.status='snoozed'; push(); await flush();
     test('snoozing without sleep-in permission shows only Stop alarm', q('.active-actions').querySelectorAll('button').length===1 && !!q('.active-actions [data-action="dismiss"]'));
+    data.alarms[0].bedtime_entity='input_boolean.charlottes_bedtime';
+    states['input_boolean.charlottes_bedtime'].state='on';
+    data.alarms[0].run.status='ringing'; push(); await flush();
+    test('asleep disables Stop and explains the wake-up requirement', q('[data-action="dismiss"]').disabled && q('[data-sleep-blocked]').textContent.includes('Mark yourself awake') && !q('[data-action="sleep_in"]'));
+    const beforeBlockedDismiss=calls.length;
+    await click('dismiss');
+    test('disabled Stop never dispatches a dismiss request', calls.length===beforeBlockedDismiss);
+    data.alarms[0].allow_sleep_in=true; push(); await flush();
+    test('Sleep in remains available only when permitted while asleep', !q('[data-action="sleep_in"]').disabled && q('[data-action="dismiss"]').disabled);
+    confirmation=true; await click('sleep_in');
+    test('allowed Sleep in dispatches its distinct server action', calls.findLast((call) => call.type==='household_alarms/action')?.action==='sleep_in');
+    data.alarms[0].run.status='snoozed'; push(); await flush();
+    test('asleep also blocks Stop while snoozed', q('[data-action="dismiss"]').disabled && !q('[data-action="snooze"]'));
+    data.alarms[0].mode='school'; push(); await flush();
+    test('school mode never offers Sleep in despite a stale enabled flag', !q('[data-action="sleep_in"]') && q('[data-action="dismiss"]').disabled);
+    states['input_boolean.charlottes_bedtime'].state='off'; card.hass={...hass}; await flush();
+    test('HA sleep-state changes reenable Stop without an alarm update', !q('[data-action="dismiss"]').disabled && !q('[data-sleep-blocked]'));
+    states['input_boolean.charlottes_bedtime'].state='on'; card.hass={...hass}; await flush();
+    test('HA sleep-state changes block Stop again without an alarm update', q('[data-action="dismiss"]').disabled);
+    data.alarms[0].bedtime_entity=''; push(); await flush();
+    test('unlinked alarm can still be stopped', !q('[data-action="dismiss"]').disabled);
     data.alarms[0]=beforeSnoozeDisplay;
     data.alarms[0].run=null; push(); await flush();
     await click("edit");
@@ -616,7 +635,7 @@
       q('#music-test').scrollIntoView();
     }
     if (new URLSearchParams(location.search).has('preview')) await click('preview');
-    if (['list','snoozed','failed'].includes(new URLSearchParams(location.search).get('review'))) {
+    if (['list','snoozed','failed','asleep'].includes(new URLSearchParams(location.search).get('review'))) {
       card._draft=null;
       data.alarms[0]={...data.alarms[0],name:'Jarvis Alarm',person:'Sir',enabled:true,time:'07:30',mode:'weekdays',weekdays:[0,1,2,3,4],speaker:'media_player.lottie_s_speaker',deadline:'07:45',next:'2026-11-18T07:30:00Z',run:{status:'dismissed',snoozes:0,error:'Music Assistant did not confirm the operation. Check the speaker and companion build.'}};
       data.alarms.push({...deep(data.alarms[0]),id:'alarm-test',name:'Test Alarm',person:'',time:'09:17',deadline:'',run:null});
@@ -629,6 +648,12 @@
         data.alarms=data.alarms.slice(0,1);
         data.alarms[0]={...data.alarms[0],name:'Dan work',time:'07:00',allow_sleep_in:true,deadline:'',
           run:{status:'ringing',snoozes:1,music_blocked:true,error:'Playback could not be confirmed. Automatic playback is blocked for this run; check the speaker and dismiss the alarm.'}};
+      }
+      if (new URLSearchParams(location.search).get('review')==='asleep') {
+        data.alarms=data.alarms.slice(0,1);
+        states['input_boolean.charlottes_bedtime'].state='on';
+        data.alarms[0]={...data.alarms[0],name:'Morning alarm',allow_sleep_in:true,deadline:'',
+          bedtime_entity:'input_boolean.charlottes_bedtime',run:{status:'ringing',snoozes:0,error:''}};
       }
       card._data=deep(data);
       card._renderList(); card._renderEditor(); card._renderMusic();

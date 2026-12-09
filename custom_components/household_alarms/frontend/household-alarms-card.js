@@ -67,12 +67,17 @@ class HouseholdAlarmsCard extends HTMLElement {
     const previousMusicChoices = this._draft?.music_enabled
       ? JSON.stringify([this._availableMusicSpeakerIds(), this._musicSpeakerWarning()]) : null;
     const reconnect = this._hass?.connection !== hass.connection;
+    const sleepStates = JSON.stringify((this._data?.alarms || []).map((alarm) =>
+      alarm.bedtime_entity ? hass.states[alarm.bedtime_entity]?.state : null));
+    const sleepChanged = sleepStates !== this._sleepStates;
+    this._sleepStates = sleepStates;
     this._hass = hass;
     if (this.isConnected && (reconnect || !this._connection)) this._connect();
     if (previousMusicChoices !== null && this.isConnected && !this._busy
         && previousMusicChoices !== JSON.stringify([this._availableMusicSpeakerIds(), this._musicSpeakerWarning()])) {
       this._renderEditor();
     }
+    if (sleepChanged && this.isConnected) this._renderList();
   }
 
   connectedCallback() {
@@ -295,7 +300,6 @@ class HouseholdAlarmsCard extends HTMLElement {
       this._renderEditor();
     } else if (["calendar", "bedtime_entity"].includes(field)) {
       if (field === "calendar" && !value && this._draft.calendar_rule === "allow") this._draft.calendar_rule = "block";
-      if (field === "bedtime_entity" && !value) this._draft.clear_sleep_on_dismiss = false;
       this._renderEditor();
     }
   }
@@ -390,14 +394,11 @@ class HouseholdAlarmsCard extends HTMLElement {
     const sleepName = d.bedtime_entity
       ? (this._hass?.states?.[d.bedtime_entity]?.attributes?.friendly_name || d.bedtime_entity)
       : "No sleep switch selected";
-    const sleep = d.bedtime_entity && d.clear_sleep_on_dismiss
-      ? `${sleepName} · Turn off on dismissal`
-      : sleepName;
     const summaries = {
       "wake-limits": `${snooze}${wake}`,
       "phone-controls": phone,
       "help-alerts": alerts,
-      "sleep-switch": sleep,
+      "sleep-switch": sleepName,
     };
     for (const [section, text] of Object.entries(summaries)) {
       const element = this.shadowRoot.querySelector(`[data-summary="${section}"]`);
@@ -481,6 +482,7 @@ class HouseholdAlarmsCard extends HTMLElement {
       (this._data.alarms.length ? this._data.alarms.map((alarm) => {
         const run = alarm.run;
         const active = ACTIVE.has(run?.status);
+        const asleep = alarm.bedtime_entity && this._hass.states[alarm.bedtime_entity]?.state === "on";
         const failed = run?.status === "ringing" && !!(run.error || run.music_blocked);
         const speaker = this._hass.states[alarm.speaker]?.attributes.friendly_name || alarm.speaker;
         const weekdays = alarm.weekdays || [];
@@ -498,7 +500,7 @@ class HouseholdAlarmsCard extends HTMLElement {
           ${this._data.test_results?.[alarm.id] ? `<div class="notice">${esc(this._data.test_results[alarm.id])}</div>` : ""}
           </div><div class="alarm-tools">${this._power(alarm.enabled, alarm.id, active || this._busy, `Turn ${alarm.name} ${alarm.enabled ? "off" : "on"}`)}
           ${active ? "" : `${this._alarmAction("edit", `Edit ${label}`, '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/>')}${this._alarmAction("test", `Test ${label}`, '<path d="M11 5 6 9H3v6h3l5 4Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/>')}${this._alarmAction("delete", `Delete ${label}`, '<path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="m19 6-1 14H6L5 6"/><path d="M10 11v5M14 11v5"/>')}`}</div></div>
-          ${active ? `<div class="actions active-actions">${run.status === "ringing" ? `<button data-action="snooze" ${!alarm.snooze_enabled || run.snoozes >= alarm.max_snoozes || run.escalated ? "disabled" : ""}>Snooze</button>` : ""}<button class="primary" data-action="dismiss">Stop alarm</button>${alarm.allow_sleep_in && alarm.mode !== "school" ? '<button data-action="sleep_in">Sleep in</button>' : ""}</div>` : ""}</section>`;
+          ${active ? `<div class="actions active-actions">${run.status === "ringing" ? `<button data-action="snooze" ${!alarm.snooze_enabled || run.snoozes >= alarm.max_snoozes || run.escalated ? "disabled" : ""}>Snooze</button>` : ""}<button class="primary" data-action="dismiss" ${asleep ? "disabled" : ""}>Stop alarm</button>${alarm.allow_sleep_in && alarm.mode !== "school" ? '<button data-action="sleep_in">Sleep in</button>' : ""}</div>${asleep ? `<p class="alarm-meta" data-sleep-blocked>Still asleep. Mark yourself awake${alarm.allow_sleep_in && alarm.mode !== "school" ? " or choose Sleep in" : ""} to stop this alarm. Saying Stop to the speaker will replay the alarm while you are asleep.</p>` : ""}` : ""}</section>`;
       }).join("") : '<p>No alarms yet. Add an alarm, save it, then test the sound before turning it on.</p>');
   }
 
@@ -526,9 +528,6 @@ class HouseholdAlarmsCard extends HTMLElement {
     const sleepName = d.bedtime_entity
       ? (this._hass?.states?.[d.bedtime_entity]?.attributes?.friendly_name || d.bedtime_entity)
       : "No sleep switch selected";
-    const sleepSummary = d.bedtime_entity && d.clear_sleep_on_dismiss
-      ? `${sleepName} · Turn off on dismissal`
-      : sleepName;
     const repeats = [["weekdays", "Choose days"], ["once", "Just once"]];
     if (["school", "non_school"].includes(d.mode)) repeats.push([d.mode, "Keep current schedule"]);
     const calendarHelp = d.calendar_rule === "allow"
@@ -610,8 +609,8 @@ class HouseholdAlarmsCard extends HTMLElement {
       <details class="settings-panel" data-section="help-alerts" ${section("help-alerts")}><summary>Help alerts<span class="settings-summary" data-summary="help-alerts">${esc(alertSummary)}</span></summary>${this._check("notify_enabled", "Send a message if help is needed")}
         ${d.notify_enabled ? `<p>Let someone know when:</p><ul class="notification-help"><li>The alarm has not been stopped by the latest wake-up time.</li><li>You choose to sleep in.</li><li>The speaker cannot play the alarm.</li></ul>${this._servicePicker("notify_service", "Send to")}<p>${d.notify_service ? "Messages will go to the person or group you choose." : "Choose a phone or group above to send a phone message. Otherwise, the message only appears in Home Assistant."}</p>` : ""}
       </details>
-      <details class="settings-panel" data-section="sleep-switch" ${section("sleep-switch")}><summary>Sleep switch<span class="settings-summary" data-summary="sleep-switch">${esc(sleepSummary)}</span></summary>${this._entity("bedtime_entity", "Existing sleep switch (optional)", "input_boolean")}
-        ${d.bedtime_entity ? this._check("clear_sleep_on_dismiss", "Turn off on dismissal") + '<p>Snooze and Sleep in leave the switch alone.</p>' : ""}
+      <details class="settings-panel" data-section="sleep-switch" ${section("sleep-switch")}><summary>Sleep switch<span class="settings-summary" data-summary="sleep-switch">${esc(sleepName)}</span></summary>${this._entity("bedtime_entity", "Existing sleep switch (optional)", "input_boolean")}
+        ${d.bedtime_entity ? '<p>While this switch is on, the alarm cannot be dismissed. Mark yourself awake or use Sleep in if allowed. Saying Stop to the speaker replays the music without repeating the morning message. Alarm controls never change this switch.</p>' : ""}
       </details>
       <p>Other alarms are not changed. Test the sound before relying on it. A spoken sentence may finish after you stop the alarm.</p>
       <div id="editor-message" class="notice" role="alert" aria-live="assertive" hidden></div>
@@ -915,7 +914,6 @@ class HouseholdAlarmsCard extends HTMLElement {
       this._renderEditor();
     }
     if (field === "calendar" && !this._draft.calendar && this._draft.calendar_rule === "allow") this._draft.calendar_rule = "block";
-    if (field === "bedtime_entity" && !this._draft.bedtime_entity) this._draft.clear_sleep_on_dismiss = false;
     if (field === "calendar" || field === "calendar_rule" || field === "calendar_days_custom" || field === "notify_service" || field === "schedule_enabled" || field === "bedtime_entity") this._renderEditor();
   }
 

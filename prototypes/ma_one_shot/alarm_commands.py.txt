@@ -14,6 +14,7 @@
                 "preserve_queue", "restore_playback", "queue_mode_lease",
                 "external_command_dismissal",
                 "stalled_playback_recovery",
+                "sleep_aware_replay",
             ],
             "queue_modes": {
                 "repeat_mode": repeat_mode,
@@ -159,11 +160,15 @@
     async def alarm_control(
         self, queue_id: str, run_id: str, action: str, volume_level: int | None = None,
         queue_modes: dict[str, Any] | None = None,
+        stop_sequence: int | None = None,
     ) -> dict[str, Any]:
         """Release one alarm segment, restoring only the music it interrupted."""
         self._check_player_permission(queue_id)
-        if action not in ("status", "snooze", "restart", "recover", "stop", "restore_modes"):
+        if action not in ("status", "snooze", "restart", "recover", "replay", "stop", "restore_modes"):
             raise InvalidDataError("Unknown alarm action")
+        if stop_sequence is not None and (
+                action != "replay" or type(stop_sequence) is not int or stop_sequence < 0):
+            raise InvalidDataError("Replay requires an exact speaker Stop sequence")
         if volume_level is not None:
             if action != "restart" or type(volume_level) is not int or not 1 <= volume_level <= 100:
                 raise InvalidDataError("Only a stopped alarm restart can reset volume (1-100)")
@@ -183,12 +188,15 @@
             # A lost response must not stop the restored music or restore twice.
             return dict(mixer.alarm_releases[key])
         segment = mixer.alarm_segments.get(key)
-        if action in ("status", "restart", "recover") and segment and segment.get("command_pending") is True:
+        if action in ("status", "restart", "recover", "replay") and segment and segment.get("command_pending") is True:
             return {"protocol": 2, "owned": False, "command_pending": True}
+        if action == "replay":
+            return await self._alarm_replay(queue_id, run_id, stop_sequence)
         if action in ("status", "restart", "recover") and segment and segment.get("dismiss_requested") is True:
             # Explicit queue Stop/Pause clears ownership before HA can poll.
             # Retain intent for this exact run, without claiming control of new audio.
-            return {"protocol": 2, "owned": False, "dismiss_requested": True}
+            return {"protocol": 2, "owned": False, "dismiss_requested": True,
+                    "stop_sequence": segment.get("stop_sequence", 0)}
         if action in ("snooze", "stop"):
             mixer.reject_run(queue_id, run_id)
         owner = mixer.owner(queue_id, run_id, data.session_id)
@@ -254,6 +262,52 @@
         if self._alarm_stalled(queue_id, run_id):
             result.update(stalled=True, recovery_attempted=bool(segment and segment.get("recovery_attempted")))
         return result
+
+    async def _alarm_replay(
+        self, queue_id: str, run_id: str, stop_sequence: int | None,
+    ) -> dict[str, Any]:
+        """Replay one confirmed Stop, never a new source/session or uncertain send."""
+        mixer = self.mass.streams.audio.briefings
+        data = self._queue_data[queue_id]
+        key = (queue_id, run_id)
+        segment = mixer.alarm_segments.get(key)
+        player = self.mass.players.get_player(queue_id)
+        current = data.queue.current_item
+        owner = mixer.owner(queue_id, run_id, data.session_id)
+        explicit = bool(segment and segment.get("dismiss_requested") is True)
+        legacy_pause = bool(owner and data.queue.state == PlaybackState.PAUSED
+                            and player and player.state.playback_state == PlaybackState.PAUSED)
+        sequence = segment.get("stop_sequence", 0) if segment else None
+        if (segment is None or key in mixer.alarm_releases
+                or type(stop_sequence) is not int or stop_sequence != sequence
+                or segment.get("replayed_stop") == sequence
+                or not (explicit or legacy_pause)
+                or player is None or not player.state.available
+                or current is None or current.queue_item_id != segment["item_id"]
+                or not any(item.queue_item_id == segment["item_id"] for item in data.items)
+                or (explicit and data.session_id not in (None, segment.get("stop_session_id")))
+                or player.state.active_source not in (None, queue_id)
+                or player.state.active_group or player.state.synced_to
+                or player.state.type == PlayerType.GROUP
+                or len(player.state.group_members or ()) > 1):
+            return {"protocol": 2, "owned": False, "replayed": False}
+        actual = player.state.volume_level
+        if type(actual) is not int or not 0 <= actual <= 100:
+            raise InvalidDataError("Check the speaker volume before replaying its alarm")
+        if owner is not None:
+            segment.update(owner)
+        if actual != segment["volume_level"]:
+            segment.update(volume_level=actual, ramp_suspended=True, original_volume=None)
+        # Consume this Stop before any await; a lost/failed response cannot replay twice.
+        # An explicit command proves intent even if the device's state report lags.
+        # Passive idle/playing alone never authorizes replay or bypasses session checks.
+        segment["replayed_stop"] = sequence
+        mixer.cancel(queue_id, run_id)
+        await self._play_index(queue_id, segment["item_id"], 0, False, briefing_owner=segment)
+        if segment.get("stop_sequence", 0) == sequence and not segment.get("command_pending"):
+            segment["dismiss_requested"] = False
+        segment.pop("zero_progress", None)
+        return {"protocol": 2, "owned": True, "state": data.queue.state.value, "replayed": True}
 
     async def _alarm_recover(
         self, queue_id: str, run_id: str, owner: dict[str, Any],
@@ -343,12 +397,14 @@
             if key[0] != queue_id:
                 continue
             owner = mixer.owner(queue_id, key[1], data.session_id)
-            if (owner and current.queue_item_id == owner["item_id"]
+            if (owner and not segment.get("command_pending") and current.queue_item_id == owner["item_id"]
                     and player.state.active_source in (None, queue_id)
                     and not player.state.active_group and not player.state.synced_to
                     and player.state.type != PlayerType.GROUP
                     and len(player.state.group_members or ()) <= 1):
-                segment["command_pending"] = True
+                segment.update(owner)
+                segment.update(command_pending=True, stop_session_id=data.session_id,
+                               stop_sequence=segment.get("stop_sequence", 0) + 1)
                 return key, segment
         return None
 

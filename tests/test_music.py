@@ -2,7 +2,7 @@
 
 import asyncio
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import types
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -297,9 +297,14 @@ class ScheduledMusicTests(unittest.IsolatedAsyncioTestCase):
     async def test_sleep_switch_change_during_snooze_never_stops_restored_music(self):
         self.alarm.update(enabled=True, bedtime_entity='input_boolean.bedtime')
         self.run.update(status='snoozed', music_attempt=None)
-        self.hass.states.set('input_boolean.bedtime', 'off')
+        now = datetime.now(timezone.utc)
+        self.run["next_ring"] = (now + timedelta(minutes=5)).isoformat()
+        self.hass.states.set('input_boolean.bedtime', 'off', last_changed=now)
         before = list(self.calls)
-        await self.manager._tick(datetime.now(timezone.utc))
+        await self.manager._tick(now)
+        self.assertEqual(self.run['status'], 'snoozed')
+        self.assertEqual(self.calls, before)
+        await self.manager._tick(now + timedelta(seconds=30))
         self.assertEqual(self.run['status'], 'dismissed')
         self.assertEqual(self.calls, before)
 
@@ -774,21 +779,22 @@ class ScheduledMusicTests(unittest.IsolatedAsyncioTestCase):
         await self.manager._tick(datetime.now(timezone.utc))
         self.assertEqual(self.count('alarm_start'), 1)
 
-    async def test_pause_dismissal_preserves_other_alarms_and_sleep_switch_preference(self):
+    async def test_awake_pause_dismissal_preserves_other_alarms_and_never_changes_switch(self):
         other = fixture.model.validate(fixture.config(name='Other alarm'))
         self.manager.alarms[other['id']] = other
         other_run = fixture.run_at(datetime.now(timezone.utc))
         self.manager.runs[other['id']] = other_run
-        self.alarm.update(bedtime_entity='input_boolean.bedtime', clear_sleep_on_dismiss=True)
-        self.hass.states.set('input_boolean.bedtime', 'on')
+        self.features.append('sleep_aware_replay')
+        self.alarm.update(bedtime_entity='input_boolean.bedtime')
+        self.hass.states.set('input_boolean.bedtime', 'off')
         await self.paused_delivery()
         self.assertEqual(other_run['status'], 'ringing')
-        self.assertIn(('input_boolean', 'turn_off', {'entity_id': 'input_boolean.bedtime'}),
-            [call[:3] for call in self.hass.services.calls])
+        self.assertFalse(any(domain == 'input_boolean' for domain, *_ in self.hass.services.calls))
 
     async def test_pause_dismissal_does_not_touch_sleep_switch_by_default(self):
         self.alarm['bedtime_entity'] = 'input_boolean.bedtime'
-        self.hass.states.set('input_boolean.bedtime', 'on')
+        self.features.append('sleep_aware_replay')
+        self.hass.states.set('input_boolean.bedtime', 'off')
         await self.paused_delivery()
         self.assertFalse(any(domain == 'input_boolean' for domain, *_ in self.hass.services.calls))
 
@@ -882,7 +888,7 @@ class ScheduledMusicTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_pause_dismiss_save_failure_never_dispatches_cleanup_or_sleep_change(self):
         self.run['music_attempt'] = 'current'
-        self.alarm.update(bedtime_entity='input_boolean.bedtime', clear_sleep_on_dismiss=True)
+        self.alarm.update(bedtime_entity='input_boolean.bedtime')
         before = deepcopy(self.run)
         self.manager.store.fail = True
         with self.assertRaises(OSError):
@@ -950,6 +956,147 @@ class ScheduledMusicTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.manager.owners)
         finally:
             companion.doCleanups()
+
+    async def test_asleep_requires_replay_capability_before_speech_or_playback(self):
+        self.alarm['bedtime_entity'] = 'input_boolean.bedtime'
+        self.hass.states.set('input_boolean.bedtime', 'on')
+        self.manager.async_briefing = AsyncMock()
+        with self.assertRaisesRegex(fixture.model.AlarmError, 'Update Music Assistant'):
+            await self.delivery.play()
+        self.manager.async_briefing.assert_not_awaited()
+        self.assertEqual(self.count('alarm_start'), 0)
+
+    async def test_generated_echo_stops_replay_while_asleep_then_dismiss_when_awake(self):
+        import test_ma_test_commands as companion_tests
+        for action in ('stop', 'pause'):
+            with self.subTest(action=action):
+                companion = companion_tests.MACommandTests()
+                await companion.asyncSetUp()
+                original_sleep = asyncio.sleep
+                async def yield_time(*args):
+                    await original_sleep(0)
+                try:
+                    companion.install_generated_queue_controls()
+                    await companion.host.alarm_start('Kitchen', 'sleep-stop', 'library://track/42',
+                        message='One briefing', tts_engine='ha/tts.piper')
+                    await getattr(companion.host, action)('Kitchen')
+                    self.alarm['bedtime_entity'] = 'input_boolean.bedtime'
+                    self.hass.states.set('input_boolean.bedtime', 'on')
+                    self.run.clear()
+                    self.run.update(fixture.run_at(datetime.now(timezone.utc)),
+                        music_attempt='sleep-stop', briefing_attempted=True)
+                    async def send(name, **kwargs):
+                        self.calls.append((name, deepcopy(kwargs)))
+                        if kwargs.get('action') == 'replay':
+                            saved = self.manager.store.data['runs'][self.alarm['id']]
+                            self.assertEqual(saved['music_replay_stop'], f"sleep-stop:{kwargs['stop_sequence']}")
+                            self.assertEqual(saved['status'], 'ringing')
+                        return await getattr(companion.host, name.split('/')[-1])(**kwargs)
+                    self.client.send_command = send
+                    self.delivery = music.AlarmMusic(self.manager, self.alarm, self.run,
+                        resolver=self.resolver, server_resolver=self.server_resolver)
+                    with patch.object(music.asyncio, 'sleep', side_effect=yield_time):
+                        await self.start()
+                        await self.settle(lambda: len(companion.positions) >= 2 or self.task.done())
+                        self.assertEqual(len(companion.positions), 2)
+                        self.assertEqual(self.run['status'], 'ringing')
+                        await getattr(companion.host, action)('Kitchen')
+                        await self.settle(lambda: len(companion.positions) >= 3 or self.task.done())
+                        self.assertEqual(len(companion.positions), 3)
+                        self.assertEqual(self.run['status'], 'ringing')
+                        self.hass.states.set('input_boolean.bedtime', 'off')
+                        await getattr(companion.host, action)('Kitchen')
+                        await asyncio.wait_for(self.task, 1)
+                    self.assertEqual(self.run['status'], 'dismissed')
+                    self.assertEqual(companion.calls.count('prepare'), 1)
+                    self.assertEqual(companion.enqueues, 1)
+                    self.assertFalse(any(domain == 'input_boolean' for domain, *_ in self.hass.services.calls))
+                finally:
+                    if self.task and not self.task.done():
+                        self.task.cancel()
+                        await asyncio.gather(self.task, return_exceptions=True)
+                    companion.doCleanups()
+
+    async def test_replay_guards_persistence_failure_duplicate_and_state_changes(self):
+        self.alarm['bedtime_entity'] = 'input_boolean.bedtime'
+        self.hass.states.set('input_boolean.bedtime', 'on')
+        self.run['music_attempt'] = self.delivery.attempt = 'exact'
+        self.delivery.client, self.delivery.queue_id = self.client, 'Kitchen'
+        state = {'dismiss_requested': True, 'stop_sequence': 1}
+        self.manager.store.fail = True
+        with self.assertRaises(OSError):
+            await self.delivery._replay_stopped(state)
+        self.assertNotIn('music_replay_stop', self.run)
+        self.assertFalse(self.calls)
+        self.manager.store.fail = False
+        original_save = self.manager.store.async_save
+        async def snooze_during_save(data):
+            await original_save(data)
+            self.run['status'] = 'snoozed'
+        with patch.object(self.manager.store, 'async_save', side_effect=snooze_during_save):
+            self.assertFalse(await self.delivery._replay_stopped(state))
+        self.assertFalse(self.calls)
+        self.run['status'] = 'ringing'
+        with self.assertRaisesRegex(fixture.model.AlarmError, 'will not be retried'):
+            await self.delivery._replay_stopped(state)
+        self.assertFalse(self.calls)
+
+    async def test_replay_rechecks_awake_replaced_attempt_shutdown_and_server_after_save(self):
+        for change in ('awake', 'replaced', 'attempt', 'closed', 'server', 'sleep_in'):
+            with self.subTest(change=change):
+                self.alarm['bedtime_entity'] = 'input_boolean.bedtime'
+                self.hass.states.set('input_boolean.bedtime', 'on')
+                self.manager.closed = False
+                self.server_id = self.alarm['music_server']
+                self.manager.runs[self.alarm['id']] = self.run
+                self.run.update(status='ringing', music_attempt='exact')
+                self.run.pop('music_replay_stop', None)
+                self.delivery.attempt = 'exact'
+                original_save = self.manager.store.async_save
+                async def change_during_save(data):
+                    await original_save(data)
+                    if change == 'awake':
+                        self.hass.states.set('input_boolean.bedtime', 'off')
+                    elif change == 'replaced':
+                        self.manager.runs[self.alarm['id']] = dict(self.run)
+                    elif change == 'attempt':
+                        self.run['music_attempt'] = 'new'
+                    elif change == 'closed':
+                        self.manager.closed = True
+                    elif change == 'sleep_in':
+                        self.run['status'] = 'sleeping_in'
+                    else:
+                        self.server_id = 'new-server'
+                with patch.object(self.manager.store, 'async_save', side_effect=change_during_save):
+                    if change == 'server':
+                        with self.assertRaises(fixture.model.AlarmError):
+                            await self.delivery._replay_stopped({'stop_sequence': 1})
+                    else:
+                        self.assertFalse(await self.delivery._replay_stopped({'stop_sequence': 1}))
+                self.assertFalse(self.calls)
+        self.manager.closed = False
+
+    async def test_replay_dispatch_failure_and_restart_keep_consumed_stop_identity(self):
+        self.alarm['bedtime_entity'] = 'input_boolean.bedtime'
+        self.hass.states.set('input_boolean.bedtime', 'on')
+        self.run['music_attempt'] = self.delivery.attempt = 'exact'
+        self.delivery.client, self.delivery.queue_id = self.client, 'Kitchen'
+        async def uncertain(name, **kwargs):
+            self.calls.append((name, deepcopy(kwargs)))
+            raise TimeoutError('private endpoint')
+        self.client.send_command = uncertain
+        with self.assertRaises(fixture.model.AlarmError):
+            await self.delivery._replay_stopped({'stop_sequence': 1})
+        self.assertEqual(self.count('alarm_control', 'replay'), 1)
+        other = fixture.AlarmManager(self.hass)
+        other.store.data = deepcopy(self.manager.store.data)
+        await other.async_load()
+        resumed = music.AlarmMusic(other, other.alarms[self.alarm['id']], other.runs[self.alarm['id']],
+            resolver=self.resolver, server_resolver=self.server_resolver)
+        with self.assertRaisesRegex(fixture.model.AlarmError, 'will not be retried'):
+            await resumed._replay_stopped({'stop_sequence': 1})
+        self.assertEqual(self.count('alarm_control', 'replay'), 1)
+        self.assertNotIn('private', str(other.warnings))
 
     async def test_pending_external_command_waits_for_confirmation_instead_of_blocking(self):
         self.run.update(music_attempt='existing', briefing_attempted=True)

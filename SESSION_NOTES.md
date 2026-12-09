@@ -74,3 +74,18 @@
 - Committed/pushed cleanup `ed687a6` on `main`, reran 421 tests and lint, and verified completed HA backup `9a84c74e` plus rollback copy `/data/v2/cache/opencode/household_alarms-before-phone-cleanup-20261202T110228Z`.
 - Deployed the three HA Python files, verified all 19 runtime code/manifest files and valid configuration, then issued one approved Core restart without retrying its 502. Verified RUNNING and fresh alarm-sensor load after 70 seconds with two enabled alarms and none active.
 - Left MA `.4` and its pins unchanged; its HA provider reconnected. Made no volume/playback/test-notification commands. Phone removal remained unverified, and MA playing/Alexa idle plus the original scheduled-audio fault remained unresolved.
+
+## 2026-12-07 — source-only sleep-aware dismissal and Echo Stop replay
+- Retired Turn off on dismissal with legacy-value compatibility. Blocked shared dismissal while the linked sleep switch was on, disabled card Stop, omitted notification Dismiss and retained opt-in Sleep in and existing Snooze limits.
+- Prepared matching companion/HA music-only replay for distinct speaker Stop/Pause commands while asleep, with persisted sequence consumption, takeover/race safeguards and unchanged speech, recovery, restoration and manual-volume budgets.
+- Passed 442 native-environment Python tests without skips and 219/219/218/218 browser checks; visually reviewed offline mobile/desktop captures. Left all changes uncommitted/unpushed and undeployed, with no restart or live feature-test/audio commands.
+- Found and preserved live-only voice-snooze changes in runtime init/manager/music; left their reconciliation and physical Echo/phone acceptance pending before any deployment.
+
+## 2026-12-09 — source-only stable-awake dismissal
+- Traced the morning alarm stopping to a 0.34-second off/on sleep-helper interval triggered by the phone charging-state automation; the scheduler sampled off and ended the run.
+- Required 30 seconds continuously off using the helper's actual state-transition timestamp before automatic dismissal. Preserved explicit controls, normal repeats/snooze wake-ups, initial awake skips and all earlier uncommitted work; changed no live files or sleep-detection automation.
+- Passed 456 native-environment Python tests without skips, targeted lint and 219/219/218/218 browser checks. Left changes uncommitted/unpushed and undeployed, with no live feature tests, audio, reload or restart. Retained the live-only voice-snooze reconciliation and matching-companion deployment prerequisites.
+
+## 2026-12-09 — approved source publication review
+- Reviewed all 14 changed files for the approved combined commit/push on `main`, preserving the existing phone-cleanup commit and history.
+- Reran all 456 Python tests without skips and 219/219/218/218 browser checks; found no new lint findings or whitespace errors. Kept deployment, live voice-snooze reconciliation, companion/app updates and physical acceptance pending; changed no live files or device behavior.

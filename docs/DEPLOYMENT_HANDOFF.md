@@ -1,5 +1,90 @@
 # Morning handoff — 2026-11-18
 
+## 2026-12-09 — stable-awake automatic dismissal (source only)
+
+- Investigated the reported self-stopping Dan work alarm read-only. The alarm
+  became active at 07:00:09.318 and inactive at 07:00:29.315. The phone charging
+  entity reported off at 07:00:29.119; the recorded trace of
+  `automation.whether_dan_is_in_bed_or_awake` confirmed it turned
+  `input_boolean.dan_is_asleep` off at 07:00:29.125. The helper returned on at
+  07:00:29.467, after the alarm scheduler had sampled the brief awake interval.
+  A further off transition occurred at 07:00:56.548. The running scheduler
+  immediately dismisses active alarms when their linked sleep helper is off.
+- Added a 30-second continuous-off requirement only to automatic dismissal of
+  active ringing/snoozed alarms in project `manager.py`. It reads the helper's
+  timezone-aware `last_changed`, so intervening state transitions reset the
+  window even if the scheduler never sampled them. Attribute-only updates do
+  not restart it. No new persisted fields, timers, listeners or service calls
+  were added. The ten-second scheduler can dismiss at its first check after
+  30 seconds; it does not guarantee an exactly 30-second stop.
+- Preserved explicit Dismiss/Sleep in rules, asleep protection, normal repeats,
+  snooze wake-ups, the initial skip-if-awake rule, phone cleanup and music
+  restoration safeguards. Missing/unknown/unavailable helpers cannot prove
+  continuous wakefulness; fresh restored states wait again after restart.
+  This does not change the separate phone charging/sleep-detection automation.
+- Passed all 456 Python tests with zero skips in the isolated MA-native
+  environment, including 14 additional regressions for threshold boundaries,
+  the morning subsecond glitch, between-tick flickers, helper disappearance,
+  attribute updates, restart, bad timestamps, DST, cancellation, storage failure,
+  per-alarm isolation, unchanged explicit controls and phone cleanup timing.
+  The restored-music snooze test now covers both the waiting and dismissal
+  phases. Targeted Ruff and diff checks passed. Chromium passed
+  219/219/218/218 checks at 320/390/620/1280px.
+- Preserved the earlier uncommitted sleep-aware UI/notification/Echo replay work.
+  This debounce follow-up changed only project manager/tests/documentation.
+  Nothing was committed/pushed or deployed; no live configuration, automation,
+  app, speaker, notification-feature test, reload or restart changed. Live-only
+  voice-snooze reconciliation and matching companion deployment remain pending
+  as described below; physical acceptance and earlier audio faults are not
+  claimed resolved.
+
+## 2026-12-07 — sleep-aware dismissal and Echo Stop replay (source only)
+
+- Removed the conflicting `clear_sleep_on_dismiss` setting and card control.
+  Legacy values remain readable but are ignored, without rewriting on load.
+  No alarm action turns off the sleep helper.
+- A linked sleep helper explicitly `on` blocks Dismiss for ringing/snoozed runs
+  in the shared manager, including phone tokens, WebSockets and service/person
+  actions. Stop is disabled in the card with a reason; Dismiss is omitted from
+  the tagged phone notification. Current sleep state is rechecked before
+  publishing controls, and stale Dismiss buttons cannot bypass the manager.
+  Awake/unlinked alarms still dismiss normally. Missing/unknown/unavailable
+  helpers do not prove sleep and retain the existing ability to dismiss.
+- Sleep in remains a separate, explicitly enabled action, hidden/rejected when
+  disallowed and always disallowed in school mode. Snooze limits stay intact.
+  Saved-alarm controls and runtime-only sound-test controls remain separate.
+- Prepared `sleep_aware_replay` in the companion template and the matching HA
+  music worker. Each captured Stop/Pause has an exact run/session/item identity
+  and sequence. While asleep, HA persists that sequence before requesting one
+  music-only replay; the companion consumes it before dispatch too. Repeated
+  distinct Stops replay while asleep; awake Stop still dismisses. Lost replies,
+  failures and cancellation do not authorize duplicate dispatch for one Stop.
+- Preserved source/session/group/item ownership guards, queue-restoration
+  snapshots, manual volume, the existing speech-attempt budget and one stalled
+  recovery per ring. Passive idle/offline is not Stop intent. Explicit Stop
+  intent tolerates lagging playback-state reports, but never a new session or
+  source. HA rechecks sleep, run, phase, shutdown and server after saving.
+- A future deployment must include matching HA Python/card code and the updated
+  companion/app. The installed `.4` is not claimed to support this capability;
+  linked-sleep music alarms reject old companions before new speech/playback.
+  No source pins, installed templates or live HA files were changed; no commit,
+  push, deployment, restart, notification-feature test or audio was performed.
+  Physical Echo/phone acceptance and the earlier scheduled-audio fault remain
+  unresolved.
+- Passed all 442 Python tests with zero skips in the isolated MA-native
+  environment, including real FFmpeg and generated-installer regressions.
+  Chromium passed 219/219/218/218 checks at 320/390/620/1280px. Visually reviewed
+  offline mobile/desktop captures of disabled Stop and enabled Sleep in.
+  Touched Python files introduced no new Ruff findings; the test-command module
+  retained its pre-existing unused `Path` import warning. No live feature tests
+  accompanied these results.
+- A read-only runtime comparison found pre-existing live-only voice-snooze
+  changes in `__init__.py`, `manager.py` and `music.py` that are not in repository
+  HEAD. These include speaker-scoped five-minute voice snoozing and suppression
+  of passive pause dismissal on voice-snooze speakers. They were not overwritten
+  or imported into this change. Reconcile and test them before a future
+  deployment; do not copy this source tree over the live files wholesale.
+
 ## 2026-12-02 — approved phone-cleanup deployment
 
 - Committed and pushed the cleanup source to `main` as

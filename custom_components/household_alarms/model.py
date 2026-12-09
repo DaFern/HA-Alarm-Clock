@@ -12,6 +12,7 @@ MODES = {"weekdays", "school", "non_school", "once"}
 CALENDAR_RULES = {"none", "block", "allow"}
 TONES = {"chime", "bell", "digital", "none"}
 RETIRED_PLAYBACK_FIELDS = {"agent", "tts", "language", "voice"}
+RETIRED_SETTINGS = RETIRED_PLAYBACK_FIELDS | {"clear_sleep_on_dismiss"}
 DEFAULTS = {
     "name": "New alarm", "person": "", "enabled": False,
     "time": "07:00", "mode": "weekdays", "weekdays": [0, 1, 2, 3, 4],
@@ -27,7 +28,7 @@ DEFAULTS = {
     "max_snoozes": 3, "deadline": "", "allow_sleep_in": False,
     "notify_enabled": False, "notify_service": "",
     "phone_enabled": False, "phone_service": "", "phone_wake_screen": True,
-    "bedtime_entity": "", "clear_sleep_on_dismiss": False, "briefing_enabled": False,
+    "bedtime_entity": "", "briefing_enabled": False,
     "assistant_id": "", "instructions": "Give a short, friendly good morning message. Include the supplied time and weather. Do not make up information.",
     "weather": "",
     "schedule_enabled": False, "schedule_calendars": [],
@@ -57,11 +58,11 @@ def validate(
     require_spoken_assistant: bool = False,
 ) -> dict:
     """Validate a complete configuration; never accept runtime fields from clients."""
-    if not isinstance(data, dict) or set(data) - (set(DEFAULTS) | RETIRED_PLAYBACK_FIELDS | {"id"}):
+    if not isinstance(data, dict) or set(data) - (set(DEFAULTS) | RETIRED_SETTINGS | {"id"}):
         raise AlarmError("Unknown alarm settings")
     # Older alarm schedules/speakers remain intact, but their independent voice
     # settings must never override a named assistant or guess which one to use.
-    result = {**DEFAULTS, **{key: value for key, value in data.items() if key not in RETIRED_PLAYBACK_FIELDS}}
+    result = {**DEFAULTS, **{key: value for key, value in data.items() if key not in RETIRED_SETTINGS}}
     result["weekdays"] = list(result["weekdays"]) if isinstance(result["weekdays"], list) else result["weekdays"]
     calendars = result["schedule_calendars"]
     if not isinstance(calendars, list) or len(calendars) > 10 or any(
@@ -86,7 +87,7 @@ def validate(
         result[key] = "\n".join(phrases)
     if not result["name"]:
         raise AlarmError("Give the alarm a name")
-    for key in ("enabled", "snooze_enabled", "repeat_message_after_snooze", "allow_sleep_in", "notify_enabled", "briefing_enabled", "schedule_enabled", "clear_sleep_on_dismiss", "music_enabled", "music_ramp_enabled", "phone_enabled", "phone_wake_screen", "calendar_days_custom"):
+    for key in ("enabled", "snooze_enabled", "repeat_message_after_snooze", "allow_sleep_in", "notify_enabled", "briefing_enabled", "schedule_enabled", "music_enabled", "music_ramp_enabled", "phone_enabled", "phone_wake_screen", "calendar_days_custom"):
         if type(result[key]) is not bool:
             raise AlarmError(f"Invalid {key}")
     if require_spoken_assistant and (result["briefing_enabled"] or result["tone"] == "none") and not result["assistant_id"]:
@@ -160,8 +161,6 @@ def validate(
             raise AlarmError(f"Invalid {key}")
     if require_speaker and not result["speaker"]:
         raise AlarmError("Select the alarm speaker")
-    if not result["bedtime_entity"]:
-        result["clear_sleep_on_dismiss"] = False
     if result["schedule_enabled"] and not result["schedule_calendars"]:
         raise AlarmError("Choose at least one calendar for today's schedule")
     if result["schedule_enabled"] and not result["briefing_enabled"]:

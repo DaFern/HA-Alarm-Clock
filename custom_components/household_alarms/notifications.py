@@ -153,9 +153,10 @@ class AlarmNotifications:
             await self._clear(alarm_id, run["phone_target"], tag)
         snooze = can_snooze(alarm, run)
         sleep_in = alarm["allow_sleep_in"] and alarm["mode"] != "school"
+        asleep = self.manager.asleep(alarm)
         failed = run["status"] == "ringing" and bool(run.get("error") or run.get("music_blocked"))
         fingerprint = (run["started"], run["status"], run["snoozes"], run.get("escalated", False),
-                       target, alarm["name"], alarm["phone_wake_screen"], snooze, sleep_in, failed)
+                       target, alarm["name"], alarm["phone_wake_screen"], snooze, sleep_in, failed, asleep)
         if self.last.get(alarm_id) == fingerprint:
             return
         token = uuid.uuid4().hex
@@ -170,10 +171,11 @@ class AlarmNotifications:
             return
         # A phase or playback-failure change must not publish stale controls/status.
         if (run["status"] != fingerprint[1] or run["snoozes"] != fingerprint[2]
-                or (run["status"] == "ringing" and bool(run.get("error") or run.get("music_blocked"))) != failed):
+                or (run["status"] == "ringing" and bool(run.get("error") or run.get("music_blocked"))) != failed
+                or self.manager.asleep(alarm) != asleep):
             self.dirty = True
             return
-        actions = [{"action": f"{PREFIX}:{alarm_id}:{dismiss_token}:dismiss", "title": "Dismiss", "authenticationRequired": False}]
+        actions = [] if asleep else [{"action": f"{PREFIX}:{alarm_id}:{dismiss_token}:dismiss", "title": "Dismiss", "authenticationRequired": False}]
         if snooze:
             actions.append({"action": f"{PREFIX}:{alarm_id}:{token}:snooze", "title": f"Snooze {alarm['snooze_minutes']} min", "authenticationRequired": False})
         if sleep_in:
@@ -184,6 +186,8 @@ class AlarmNotifications:
         status = "Alarm ringing" if run["status"] == "ringing" else "Snoozed until " + run["next_ring"]
         if failed:
             status = "Playback failed"
+        if asleep:
+            status += " · Still asleep; mark yourself awake" + (" or choose Sleep in" if sleep_in else "")
         await self._send(target, {"title": "HA-AlarmClock", "message": html.escape(alarm["name"]) + " — " + status, "data": data})
         self.shown[alarm_id] = (target, tag)
         self.last[alarm_id] = fingerprint

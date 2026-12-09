@@ -649,7 +649,8 @@ class MACommandTests(unittest.IsolatedAsyncioTestCase):
             await getattr(self.host, action)('Kitchen')
             self.assertIsNone(self.mixer.owner('Kitchen', run, self.data.session_id))
             status = await self.host.alarm_control('Kitchen', run, 'status')
-            self.assertEqual(status, {'protocol': 2, 'owned': False, 'dismiss_requested': True})
+            self.assertEqual(status, {'protocol': 2, 'owned': False, 'dismiss_requested': True,
+                                      'stop_sequence': 1})
             # Retrying status/restart must not consume intent or revive playback.
             self.assertEqual(await self.host.alarm_control('Kitchen', run, 'restart'), status)
             self.assertEqual(await self.host.alarm_control('Kitchen', run, 'status'), status)
@@ -675,6 +676,172 @@ class MACommandTests(unittest.IsolatedAsyncioTestCase):
             finish.set()
             await task
         self.assertTrue((await self.host.alarm_control('Kitchen', 'pending', 'status'))['dismiss_requested'])
+
+    async def test_stop_replay_is_music_only_same_item_with_one_attempt_per_command(self):
+        self.install_generated_queue_controls()
+        await self.host.alarm_start('Kitchen', 'sleep', 'library://track/22',
+            message='One briefing', tts_engine='ha/tts.piper')
+        item = self.queue.current_item.queue_item_id
+        for sequence, action in enumerate(('stop', 'pause', 'stop'), 1):
+            await getattr(self.host, action)('Kitchen')
+            self.assertEqual((await self.host.alarm_control('Kitchen', 'sleep', 'status'))['stop_sequence'], sequence)
+            result = await self.host.alarm_control('Kitchen', 'sleep', 'replay', stop_sequence=sequence)
+            self.assertTrue(result['replayed'])
+            self.assertEqual(self.queue.current_item.queue_item_id, item)
+            self.assertFalse((await self.host.alarm_control(
+                'Kitchen', 'sleep', 'replay', stop_sequence=sequence))['replayed'])
+            self.assertEqual(len(self.positions), sequence + 1)
+        self.assertEqual(self.calls.count('prepare'), 1)
+        self.assertEqual(self.enqueues, 1)
+        self.assertEqual(sum(call == ('play_index', True) for call in self.calls), 1)
+
+    async def test_replay_preserves_manual_volume_original_music_and_queue_preferences(self):
+        self.install_generated_queue_controls()
+        prior = types.SimpleNamespace(queue_item_id='prior', uri='library://track/3')
+        self.data.items = [prior]
+        self.queue.current_item = prior
+        self.queue.state = self.player.state.playback_state = State.PLAYING
+        self.queue.corrected_elapsed_time = 42
+        self.queue.repeat_mode = RepeatMode.ALL
+        self.queue.autoplay_enabled = True
+        await self.host.alarm_start('Kitchen', 'sleep', 'library://track/22')
+        self.player.state.volume_level = 11
+        await self.host.stop('Kitchen')
+        await self.host.alarm_control('Kitchen', 'sleep', 'replay', stop_sequence=1)
+        self.assertEqual(self.player.state.volume_level, 11)
+        self.assertEqual(self.queue.repeat_mode, RepeatMode.OFF)
+        await self.host.alarm_control('Kitchen', 'sleep', 'stop')
+        self.assertEqual(self.positions[-1], ('prior', 42))
+        self.assertEqual(self.player.state.volume_level, 11)
+        self.assertEqual(self.queue.repeat_mode, RepeatMode.ALL)
+        self.assertTrue(self.queue.autoplay_enabled)
+        self.assertEqual(self.data.items, [prior])
+
+    async def test_replay_rejects_takeover_deleted_item_group_offline_and_stale_sequence(self):
+        self.install_generated_queue_controls()
+        await self.host.alarm_start('Kitchen', 'sleep', 'library://track/22')
+        await self.host.stop('Kitchen')
+        before = list(self.positions)
+        for obj, field, value in (
+                (self.player.state, 'active_source', 'other'),
+                (self.player.state, 'active_group', 'group'),
+                (self.player.state, 'synced_to', 'group'),
+                (self.player.state, 'type', 'group'),
+                (self.player.state, 'group_members', ['one', 'two']),
+                (self.player.state, 'available', False),
+                (self.queue, 'current_item', types.SimpleNamespace(queue_item_id='other')),
+                (self.data, 'session_id', 'replacement'),
+                (self.data, 'items', [])):
+            old = getattr(obj, field)
+            setattr(obj, field, value)
+            with self.subTest(field=field):
+                self.assertFalse((await self.host.alarm_control(
+                    'Kitchen', 'sleep', 'replay', stop_sequence=1))['replayed'])
+            setattr(obj, field, old)
+        for sequence in (None, 0, 2):
+            self.assertFalse((await self.host.alarm_control(
+                'Kitchen', 'sleep', 'replay', stop_sequence=sequence))['replayed'])
+        for sequence in (True, '1', -1):
+            with self.assertRaises(ValueError):
+                await self.host.alarm_control('Kitchen', 'sleep', 'replay', stop_sequence=sequence)
+        self.assertEqual(self.positions, before)
+
+    async def test_replay_requires_stop_or_owned_confirmed_pause_not_natural_idle(self):
+        await self.host.alarm_start('Kitchen', 'sleep', 'library://track/22')
+        self.queue.state = self.player.state.playback_state = State.IDLE
+        self.assertFalse((await self.host.alarm_control('Kitchen', 'sleep', 'replay', stop_sequence=0))['replayed'])
+        self.queue.state = self.player.state.playback_state = State.PAUSED
+        self.assertTrue((await self.host.alarm_control('Kitchen', 'sleep', 'replay', stop_sequence=0))['replayed'])
+        self.assertEqual(len(self.positions), 2)
+
+    async def test_confirmed_stop_or_pause_replays_even_when_player_state_reports_lag(self):
+        self.install_generated_queue_controls()
+        for action in ('stop', 'pause'):
+            run = f'lagging-{action}'
+            await self.host.alarm_start('Kitchen', run, 'library://track/22')
+            await getattr(self.host, action)('Kitchen')
+            self.queue.state = self.player.state.playback_state = State.PLAYING
+            result = await self.host.alarm_control('Kitchen', run, 'replay', stop_sequence=1)
+            self.assertTrue(result['replayed'])
+        self.assertEqual(len(self.positions), 4)
+
+    async def test_failed_cancelled_or_uncertain_replay_cannot_dispatch_twice(self):
+        self.install_generated_queue_controls()
+        original = self.host._play_index
+        for index, error in enumerate((ValueError('private failure'), asyncio.CancelledError())):
+            run = f'uncertain-{index}'
+            self.host._play_index = original
+            await self.host.alarm_start('Kitchen', run, 'library://track/22')
+            await self.host.stop('Kitchen')
+            async def dispatch_then_fail(*args, **kwargs):
+                await original(*args, **kwargs)
+                raise error
+            self.host._play_index = dispatch_then_fail
+            with self.assertRaises(type(error)):
+                await self.host.alarm_control('Kitchen', run, 'replay', stop_sequence=1)
+            before = list(self.positions)
+            self.assertFalse((await self.host.alarm_control(
+                'Kitchen', run, 'replay', stop_sequence=1))['replayed'])
+            self.assertEqual(self.positions, before)
+
+    async def test_replay_never_rearms_speech_or_stalled_recovery_budget(self):
+        self.install_generated_queue_controls()
+        await self.host.alarm_start('Kitchen', 'sleep', 'library://track/22')
+        self.mixer.alarm_segments[('Kitchen', 'sleep')]['recovery_attempted'] = True
+        await self.host.stop('Kitchen')
+        await self.host.alarm_control('Kitchen', 'sleep', 'replay', stop_sequence=1)
+        self.assertTrue(self.mixer.alarm_segments[('Kitchen', 'sleep')]['recovery_attempted'])
+
+    async def test_replay_permission_failure_or_release_never_starts_audio(self):
+        self.install_generated_queue_controls()
+        await self.host.alarm_start('Kitchen', 'sleep', 'library://track/22')
+        await self.host.stop('Kitchen')
+        self.denied = True
+        with self.assertRaises(PermissionError):
+            await self.host.alarm_control('Kitchen', 'sleep', 'replay', stop_sequence=1)
+        self.denied = False
+        await self.host.alarm_control('Kitchen', 'sleep', 'stop')
+        self.assertFalse((await self.host.alarm_control('Kitchen', 'sleep', 'replay', stop_sequence=1))['replayed'])
+        self.assertEqual(len(self.positions), 1)
+
+    async def test_new_stop_during_replay_is_not_consumed_by_previous_dispatch(self):
+        self.install_generated_queue_controls()
+        await self.host.alarm_start('Kitchen', 'sleep', 'library://track/22')
+        await self.host.stop('Kitchen')
+        original = self.host._play_index
+        async def stop_after_dispatch(*args, **kwargs):
+            await original(*args, **kwargs)
+            await self.host.pause('Kitchen')
+        self.host._play_index = stop_after_dispatch
+        await self.host.alarm_control('Kitchen', 'sleep', 'replay', stop_sequence=1)
+        state = await self.host.alarm_control('Kitchen', 'sleep', 'status')
+        self.assertTrue(state['dismiss_requested'])
+        self.assertEqual(state['stop_sequence'], 2)
+        self.host._play_index = original
+        self.assertTrue((await self.host.alarm_control('Kitchen', 'sleep', 'replay', stop_sequence=2))['replayed'])
+        self.assertEqual(len(self.positions), 3)
+
+    async def test_replay_does_not_race_a_pending_speaker_command(self):
+        self.install_generated_queue_controls()
+        await self.host.alarm_start('Kitchen', 'sleep', 'library://track/22')
+        entered, finish = asyncio.Event(), asyncio.Event()
+        original = self.host._handle_stop
+        async def pending(queue_id):
+            entered.set()
+            await finish.wait()
+            await original(queue_id)
+        self.host._handle_stop = pending
+        task = asyncio.create_task(self.host.stop('Kitchen'))
+        try:
+            await entered.wait()
+            result = await self.host.alarm_control('Kitchen', 'sleep', 'replay', stop_sequence=1)
+            self.assertTrue(result['command_pending'])
+            self.assertEqual(len(self.positions), 1)
+        finally:
+            finish.set()
+            await task
+        self.assertTrue((await self.host.alarm_control(
+            'Kitchen', 'sleep', 'replay', stop_sequence=1))['replayed'])
 
     async def test_generated_failed_or_cancelled_pause_does_not_confirm_dismissal(self):
         self.install_generated_queue_controls()

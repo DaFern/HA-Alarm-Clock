@@ -51,6 +51,11 @@ def require_ramp(alarm, ready):
         raise AlarmError("This version of Music Assistant does not support timed volume increases. Update Music Assistant or turn off the volume ramp.")
 
 
+def require_sleep_replay(alarm, ready):
+    if alarm["bedtime_entity"] and "sleep_aware_replay" not in ready.get("features", []):
+        raise AlarmError("Update Music Assistant to support speaker Stop replay for alarms with a sleep switch.")
+
+
 class MusicVolumeRamp:
     """One ring's timer: no elapsed-time catch-up and no media commands.
 
@@ -191,10 +196,10 @@ class AlarmMusic:
         self.submitted = bool(self.attempt)
         self.takeover = False
 
-    async def control(self, action):
+    async def control(self, action, **extra):
         result = await command(self.client, "player_queues/alarm_control", queue_id=self.queue_id,
                                run_id=self.attempt, action=action,
-                               queue_modes=self.run.get("music_queue_modes"), timeout=15)
+                               queue_modes=self.run.get("music_queue_modes"), timeout=15, **extra)
         if not isinstance(result, dict) or result.get("protocol") != PROTOCOL or type(result.get("owned")) is not bool:
             raise AlarmError("Music Assistant returned an incompatible alarm-control response")
         return result
@@ -253,6 +258,41 @@ class AlarmMusic:
                 self.run.update(previous)
                 raise
 
+    async def _replay_stopped(self, state):
+        """One music-only dispatch per exact Stop; keep the occurrence and speech budget."""
+        sequence = state.get("stop_sequence", 0)
+        if type(sequence) is not int or sequence < 0:
+            raise AlarmError("Music Assistant could not identify the speaker Stop; alarm replay was not attempted.")
+        identity = f"{self.attempt}:{sequence}"
+        async with self.manager.lock:
+            if (self.manager.closed or self.manager.runs.get(self.alarm["id"]) is not self.run
+                    or self.run.get("status") != "ringing"
+                    or self.run.get("music_attempt") != self.attempt
+                    or self.run.get("music_blocked") or not self.manager.asleep(self.alarm)):
+                return False
+            if self.server_resolver(self.manager.hass, self.alarm["speaker"]) != self.alarm["music_server"]:
+                raise AlarmError("The Music Assistant connection changed; alarm replay was not attempted.")
+            if self.run.get("music_replay_stop") == identity:
+                raise AlarmError("Alarm replay after speaker Stop was not confirmed. Check the speaker; this Stop will not be retried.")
+            previous = dict(self.run)
+            self.run["music_replay_stop"] = identity
+            try:
+                await self.manager._save()
+            except BaseException:
+                self.run.clear()
+                self.run.update(previous)
+                raise
+        if (self.manager.closed or self.manager.runs.get(self.alarm["id"]) is not self.run
+                or self.run.get("status") != "ringing" or self.run.get("music_blocked")
+                or self.run.get("music_attempt") != self.attempt or not self.manager.asleep(self.alarm)):
+            return False
+        if self.server_resolver(self.manager.hass, self.alarm["speaker"]) != self.alarm["music_server"]:
+            raise AlarmError("The Music Assistant connection changed; alarm replay was not attempted.")
+        result = await self.control("replay", stop_sequence=sequence)
+        if not result["owned"] or result.get("replayed") is not True:
+            raise AlarmError("Alarm replay after speaker Stop was not confirmed. Other playback was left alone; check the speaker.")
+        return True
+
     async def play(self):
         self.client, self.queue_id = self.resolver(self.manager.hass, self.alarm["speaker"])
         if self.server_resolver(self.manager.hass, self.alarm["speaker"]) != self.alarm["music_server"]:
@@ -264,6 +304,7 @@ class AlarmMusic:
             if not self.submitted:
                 ready = await capabilities(self.client, self.queue_id)
                 require_ramp(self.alarm, ready)
+                require_sleep_replay(self.alarm, ready)
                 if ready.get("ready") is not True:
                     raise AlarmError("; ".join(ready.get("reasons", [])) or "The music speaker is not ready")
                 await self._persist(music_queue_modes=ready["queue_modes"])
@@ -309,8 +350,10 @@ class AlarmMusic:
                     raise AlarmError("Music Assistant did not confirm the alarm start")
                 await self._persist(error="", cycles=self.run["cycles"] + 1)
                 self.manager.changed()
-            elif self.alarm.get("music_ramp_enabled"):
-                require_ramp(self.alarm, await capabilities(self.client, self.queue_id))
+            elif self.alarm.get("music_ramp_enabled") or self.alarm["bedtime_entity"]:
+                ready = await capabilities(self.client, self.queue_id)
+                require_ramp(self.alarm, ready)
+                require_sleep_replay(self.alarm, ready)
             ramp = MusicVolumeRamp(self.alarm, self.client, self.queue_id, self.attempt,
                 suspended=self.run.get("music_ramp_suspended", False))
             while True:
@@ -336,7 +379,11 @@ class AlarmMusic:
                         if not self.run.get("music_attempt"):
                             await self._persist(error="", music_blocked=False)
                         self.manager.changed()
-                    return
+                        return
+                    if not await self._replay_stopped(state):
+                        return
+                    await asyncio.sleep(2)
+                    continue
                 if not state["owned"]:
                     self.takeover = True
                     await self._persist(music_blocked=True, error="Music playback changed elsewhere. Other audio was left alone; dismiss this alarm to finish.")

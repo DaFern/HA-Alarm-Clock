@@ -734,7 +734,7 @@ class PhoneControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.run['status'], 'dismissed')
 
     async def test_sleep_in_button_stays_during_snooze_and_clears_without_sleep_switch_change(self):
-        self.alarm.update(bedtime_entity='input_boolean.bedtime', clear_sleep_on_dismiss=True)
+        self.alarm.update(bedtime_entity='input_boolean.bedtime')
         self.hass.states.set('input_boolean.bedtime', 'on')
         await self.sync()
         sleep_in = self.action('sleep_in')
@@ -751,6 +751,100 @@ class PhoneControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(domain == 'input_boolean' for domain, *_ in self.hass.services.calls))
         await self.press(sleep_in)
         self.assertEqual(self.run['status'], 'sleeping_in')
+
+    async def test_asleep_hides_dismiss_but_keeps_only_permitted_snooze_and_sleep_in(self):
+        self.alarm['bedtime_entity'] = 'input_boolean.bedtime'
+        self.hass.states.set('input_boolean.bedtime', 'on')
+        await self.sync()
+        self.assertEqual([row['title'] for row in self.controls()[-1]['data']['actions']],
+                         ['Snooze 5 min', 'Sleep in'])
+        self.assertIn('Still asleep', self.controls()[-1]['message'])
+        self.alarm['allow_sleep_in'] = False
+        await self.sync()
+        self.assertEqual([row['title'] for row in self.controls()[-1]['data']['actions']],
+                         ['Snooze 5 min'])
+        self.alarm['snooze_enabled'] = False
+        await self.sync()
+        self.assertEqual(self.controls()[-1]['data']['actions'], [])
+        self.assertNotIn('choose Sleep in', self.controls()[-1]['message'])
+        self.assertEqual(self.run['status'], 'ringing')
+        self.assertFalse(self.clears())
+
+    async def test_stale_dismiss_button_cannot_bypass_live_asleep_state_or_clear_notification(self):
+        self.alarm['bedtime_entity'] = 'input_boolean.bedtime'
+        self.hass.states.set('input_boolean.bedtime', 'off')
+        await self.sync()
+        old_dismiss = self.action('dismiss')
+        for status in ('ringing', 'snoozed'):
+            self.run['status'] = status
+            self.hass.states.set('input_boolean.bedtime', 'on')
+            before = deepcopy(self.run)
+            await self.press(old_dismiss)
+            self.assertEqual(self.run, before)
+            await self.sync()
+            self.assertFalse(any(row['action'].endswith(':dismiss')
+                                 for row in self.controls()[-1]['data']['actions']))
+        self.assertFalse(self.clears())
+        self.hass.states.set('input_boolean.bedtime', 'off')
+        await self.press(old_dismiss)
+        self.assertEqual(self.run['status'], 'dismissed')
+        await self.sync()
+        self.assertTrue(self.clears())
+
+    async def test_sleep_change_updates_same_occurrence_without_repeat_push_spam(self):
+        self.alarm['bedtime_entity'] = 'input_boolean.bedtime'
+        self.hass.states.set('input_boolean.bedtime', 'on')
+        await self.sync()
+        first = self.controls()[-1]['data']['tag']
+        await self.sync()
+        self.assertEqual(len(self.controls()), 1)
+        self.hass.states.set('input_boolean.bedtime', 'off')
+        await self.sync()
+        self.assertEqual(len(self.controls()), 2)
+        self.assertEqual(self.controls()[-1]['data']['tag'], first)
+        self.assertEqual(self.action('dismiss').split(':')[-1], 'dismiss')
+        self.assertNotIn('Still asleep', self.controls()[-1]['message'])
+        self.assertFalse(self.clears())
+
+    async def test_sleep_state_change_during_save_does_not_publish_stale_dismiss_button(self):
+        self.alarm['bedtime_entity'] = 'input_boolean.bedtime'
+        self.hass.states.set('input_boolean.bedtime', 'off')
+        original = self.manager.store.async_save
+        async def asleep_during_save(data):
+            await original(data)
+            self.hass.states.set('input_boolean.bedtime', 'on')
+        with patch.object(self.manager.store, 'async_save', side_effect=asleep_during_save):
+            await self.sync()
+        self.assertFalse(self.controls())
+        self.assertTrue(self.phone.dirty)
+        await self.sync()
+        self.assertFalse(any(row['action'].endswith(':dismiss')
+                             for row in self.controls()[-1]['data']['actions']))
+
+    async def test_awake_glitch_does_not_clear_phone_notification_before_stable_auto_dismiss(self):
+        self.alarm.update(enabled=True, bedtime_entity='input_boolean.bedtime')
+        now = datetime.now(timezone.utc)
+        self.run['next_ring'] = (now + timedelta(hours=1)).isoformat()
+        self.hass.states.set('input_boolean.bedtime', 'on', last_changed=now - timedelta(hours=1))
+        await self.sync()
+        tag = self.controls()[-1]['data']['tag']
+        self.hass.states.set('input_boolean.bedtime', 'off', last_changed=now)
+        await self.manager._tick(now + timedelta(seconds=.2))
+        await self.sync()
+        self.hass.states.set('input_boolean.bedtime', 'on', last_changed=now + timedelta(seconds=.34))
+        await self.manager._tick(now + timedelta(seconds=10))
+        await self.sync()
+        self.assertEqual(self.run['status'], 'ringing')
+        self.assertFalse(self.clears())
+        self.assertEqual(self.controls()[-1]['data']['tag'], tag)
+        self.hass.states.set('input_boolean.bedtime', 'off', last_changed=now + timedelta(seconds=20))
+        await self.manager._tick(now + timedelta(seconds=49))
+        await self.sync()
+        self.assertFalse(self.clears())
+        await self.manager._tick(now + timedelta(seconds=50))
+        await self.sync()
+        self.assertEqual(self.run['status'], 'dismissed')
+        self.assertEqual(self.clears()[0]['data']['tag'], tag)
 
     async def test_sleep_in_hidden_and_old_action_rejected_when_permission_is_removed(self):
         await self.sync()

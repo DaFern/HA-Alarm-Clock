@@ -409,12 +409,51 @@ time, that occurrence is recorded as missed; turning it back on during the
 five-minute catch-up window does not replay it, including after a restart.
 Future occurrences stay enabled.
 
-With a linked switch, **Turn off the sleep switch when I dismiss the alarm** is
-opt-in per alarm and defaults off for existing alarms. Explicit dismissal of a
-ringing or snoozed run saves the dismissal and cancels delivery before trying to
-turn off the switch. A switch failure shows a warning without restoring the
-alarm. Snooze and Sleep in do not change the switch. Dashboard and service-based
-dismissals share this path; this does not establish a verified Echo command.
+Once an alarm is active, its sleep switch must remain **off continuously for
+30 seconds** before the scheduler automatically dismisses it. Dismissal happens
+on the first scheduler check at or after that threshold (normally within another
+10 seconds). An off/on flicker, including one between scheduler checks, cannot
+consume the occurrence or clear its phone notification. Normal repeats and
+snooze wake-ups continue while confirmation is pending.
+
+The check uses the entity's `last_changed`, not an attribute-update timestamp or
+a saved per-run timer. Returning from asleep, unknown, unavailable or a removed
+helper starts a fresh off period. A newly restored state after a Core restart
+must build its own 30-second history; missing, naive or future timestamps cannot
+authorize immediate automatic dismissal. Explicit Dismiss/Sleep in controls and
+the initial skip-if-awake scheduling rule keep their existing behavior.
+
+With a linked switch **on** (asleep), Dismiss cannot stop a ringing or snoozed
+alarm. The card disables Stop with an explanation; the phone notification omits
+Dismiss. The shared server check also rejects stale phone buttons, WebSocket
+actions and service/person dismissals. Mark yourself awake or choose **Sleep in**
+if that alarm permits it. Sleep in is never offered for school-day alarms, and
+Snooze keeps its normal limits. No alarm control changes the sleep switch.
+
+The conflicting **Turn off on dismissal** setting has been retired. Old saved
+values and old-card submissions are accepted but ignored, without rewriting
+storage merely to load it. An unlinked alarm still dismisses normally. Only an
+explicit `on` blocks dismissal; a missing, unknown or unavailable helper is not
+treated as proof of sleep and does not lock out the controls.
+
+For scheduled music alarms, a confirmed speaker Stop/Pause while asleep requests
+a music-only replay of the same alarm item, preserving the occurrence, original
+queue-restoration snapshot and manual volume changes. Each Stop gets its own
+sequence; that sequence is consumed in HA storage and the companion before
+dispatch. A failed, cancelled or uncertain replay is not blindly retried.
+This does not rearm the briefing or reset the separate one-stall-recovery-per-ring
+budget. Once awake, or without a linked switch, speaker Stop dismisses normally.
+The companion rejects replay after queue/source/session takeover, item removal,
+release, grouping or player unavailability; passive idle/offline alone is not a
+Stop command. Delayed playback-state reporting does not invalidate an otherwise
+exact confirmed Stop. Separate runtime-only sound tests remain independently
+stoppable and do not change saved alarms.
+
+This follow-up is **source-only**. Echo replay needs a companion advertising
+`sleep_aware_replay`, prepared in `prototypes/ma_one_shot/alarm_commands.py.txt`;
+deploy matching HA and companion code together after separate approval. A
+linked-sleep music alarm rejects an older companion before new speech/playback,
+with an update message. No physical Echo or phone acceptance is claimed here.
 
 For either selected-weekday calendar rule, an unavailable or failed calendar
 check rings on an otherwise eligible day, with a visible warning. A successful
@@ -498,8 +537,9 @@ from the optional event filters used in a morning message.
 
 An optional latest wake-up time ends snoozing and raises the alarm to its loudest
 volume. If alerts are enabled, one message is sent until the alarm is stopped.
-The alarm does not claim that anyone is physically awake. Dismissal changes a
-linked sleep switch only when the per-alarm option is explicitly enabled.
+The alarm does not claim that anyone is physically awake. A linked sleep switch
+that is on blocks dismissal; mark yourself awake or use Sleep in when permitted.
+Alarm controls never change the switch.
 
 Use a notification destination such as the existing `notify.adults` service for
 phone alerts. If none is selected, alerts are persistent notifications **inside
