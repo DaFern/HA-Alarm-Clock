@@ -87,6 +87,9 @@ class AlarmManager:
                     raise ValueError
                 if type(run["cycles"]) is not int or run["cycles"] < 0:
                     raise ValueError
+                if run["status"] == "snoozed" and run.get("music_attempt"):
+                    run.update(music_blocked=True, music_stop_pending=False,
+                               error="Music stop was not confirmed before restart. Check the speaker.")
                 self.runs[alarm_id] = run
             self.phone_notifications.cleanup.restore(data.get("phone_notifications", []))
         except (KeyError, TypeError, ValueError) as err:
@@ -389,6 +392,8 @@ class AlarmManager:
                 snooze_settings = {**alarm, "snooze_minutes": 5} if voice_speaker is not None else alarm
                 wake = snooze_until(snooze_settings, run, dt_util.now())
                 run.update(status="snoozed", next_ring=wake.isoformat(), snoozes=run["snoozes"] + 1)
+                if run.get("music_attempt") and not run.get("music_blocked"):
+                    run.update(music_stop_pending=True, music_blocked=True)
             elif action == "sleep_in":
                 if alarm["mode"] == "school" or not alarm["allow_sleep_in"]:
                     raise AlarmError("Sleeping in is not allowed for this alarm")
@@ -401,6 +406,8 @@ class AlarmManager:
                 run["status"] = "dismissed"
             else:
                 raise AlarmError("Unknown alarm action")
+            if action != "snooze" and run.get("music_stop_pending"):
+                run["music_stop_pending"] = False
             if run.get("phone_token"):
                 run["phone_token"] = uuid.uuid4().hex
             if action in ("dismiss", "sleep_in") and run.get("phone_dismiss_token"):
@@ -425,9 +432,15 @@ class AlarmManager:
                 task.cancel()
         if task:
             await asyncio.gather(task, return_exceptions=True)
-        if alarm["music_enabled"] and run.get("music_attempt"):
+        if (alarm["music_enabled"] and run.get("music_attempt") and self.runs.get(alarm_id) is run
+                and (action != "snooze" or (run["status"] == "snoozed" and not run.get("music_stop_reason")))):
             await AlarmMusic(self, alarm, run).stop()
         self.changed()
+        if (action == "snooze" and run.get("music_blocked") and run["status"] == "snoozed"
+                and self.runs.get(alarm_id) is run and alarm_id not in self.delivery_alerted):
+            self.delivery_alerted.add(alarm_id)
+            await self._notify(alarm, "Alarm needs attention",
+                               f"{alarm['name']}: snooze failed. Check the speaker and set another alarm.")
         self.hass.bus.async_fire(f"{DOMAIN}_{action}", {"alarm_id": alarm_id, "person": alarm["person"]})
         if action == "sleep_in":
             await self._notify(alarm, "Sleeping in", f"{alarm['person'] or alarm['name']} chose to sleep in.")
@@ -574,7 +587,7 @@ class AlarmManager:
                         continue
                     deadline = deadline_at(alarm, started.astimezone(now.tzinfo))
                     if deadline and now.timestamp() >= deadline.timestamp():
-                        if not run.get("escalated"):
+                        if not run.get("escalated") and not run.get("music_stop_pending"):
                             run.update(escalated=True, next_ring=now.isoformat(), status="ringing")
                             task = self.tasks.get(alarm_id)
                             if task:
@@ -582,7 +595,14 @@ class AlarmManager:
                             changed = True
                         if alarm["notify_enabled"] and not run.get("deadline_alerted") and alarm_id not in self.alert_tasks:
                             alert.append(alarm_id)
-                    if now.timestamp() >= datetime.fromisoformat(run["next_ring"]).timestamp() and alarm_id not in self.tasks and not run.get("music_blocked"):
+                    if (now.timestamp() >= datetime.fromisoformat(run["next_ring"]).timestamp()
+                            and alarm_id not in self.tasks and not run.get("music_blocked")
+                            and not (run["status"] == "snoozed" and run.get("music_attempt"))):
+                        if (run.get("music_recovery_release")
+                                and now.timestamp() - datetime.fromisoformat(run["next_ring"]).timestamp() > 60):
+                            run.update(music_blocked=True, error="The recovered snooze expired. Check the speaker.")
+                            changed = True
+                            continue
                         run.update(status="ringing", next_ring=elapsed_after(now, alarm["repeat_seconds"]).isoformat())
                         deliver.append(alarm_id)
                         changed = True

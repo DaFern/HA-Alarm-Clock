@@ -484,6 +484,7 @@ class HouseholdAlarmsCard extends HTMLElement {
         const active = ACTIVE.has(run?.status);
         const asleep = alarm.bedtime_entity && this._hass.states[alarm.bedtime_entity]?.state === "on";
         const failed = run?.status === "ringing" && !!(run.error || run.music_blocked);
+        const snoozeStatus = run?.music_stop_pending ? "Checking stop" : run?.music_blocked ? "Snooze failed" : "Snoozing";
         const speaker = this._hass.states[alarm.speaker]?.attributes.friendly_name || alarm.speaker;
         const weekdays = alarm.weekdays || [];
         const schedule = { school: "School days", non_school: "Non-school days", once: alarm.date,
@@ -492,7 +493,7 @@ class HouseholdAlarmsCard extends HTMLElement {
         const next = this._nextOccurrence(alarm);
         const label = alarm.name;
         return `<section class="alarm" data-id="${esc(alarm.id)}"><div class="alarm-row"><div class="alarm-copy">
-          <div class="alarm-heading"><span class="time">${esc(alarm.time)}</span><span class="name">${esc(label)}</span>${active ? `<span class="pill">${run.status === "snoozed" ? "Snoozing" : failed ? "Playback failed" : "Ringing"}</span>` : ""}</div>
+          <div class="alarm-heading"><span class="time">${esc(alarm.time)}</span><span class="name">${esc(label)}</span>${active ? `<span class="pill">${run.status === "snoozed" ? snoozeStatus : failed ? "Playback failed" : "Ringing"}</span>` : ""}</div>
           <p class="alarm-meta">${esc(schedule)} · ${esc(speaker)}</p>
           <p class="alarm-meta"><span class="next-occurrence"><strong>Next:</strong> ${esc(next)}</span>${alarm.deadline ? " · Get up by " + esc(alarm.deadline) : ""}</p>
           ${run?.error ? `<details class="playback-warning"><summary>Playback failed — details</summary><p>${esc(run.error)}</p></details>` : ""}

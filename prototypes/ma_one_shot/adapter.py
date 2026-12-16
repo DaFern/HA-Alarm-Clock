@@ -223,6 +223,7 @@ class OneShotMixer:
         self._seen: set[tuple[str, str]] = set()
         self._alarm_starts: set[tuple[str, str]] = set()
         self.alarm_releases: dict[tuple[str, str], dict[str, Any]] = {}
+        self.snooze_guards: dict[tuple[str, str], tuple[Any, Any]] = {}
         self.alarm_segments: dict[tuple[str, str], dict[str, Any]] = {}
         self._owners: dict[str, dict[str, Any]] = {}
 

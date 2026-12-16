@@ -7,6 +7,8 @@ import re
 import time
 import uuid
 
+from homeassistant.util import dt as dt_util
+
 from .assistants import resolve_assistant
 from .ma_audio import resolve_client, resolve_server_id
 from .model import AlarmError, morning_message_due, volume
@@ -21,6 +23,14 @@ STALLED_ERROR = "Alarm playback is still stalled at zero after recovery. Check M
 RECOVERY_ERROR = "Alarm playback stalled at zero and recovery was not confirmed. Check Music Assistant and the speaker; no further playback retries will be made for this ring."
 
 
+class CommandFailure(AlarmError):
+    """Keep a safe category, never the upstream error text."""
+
+    def __init__(self, reason):
+        super().__init__("Music Assistant did not confirm the operation. Check Music Assistant and the speaker before trying playback again.")
+        self.reason = reason
+
+
 async def command(client, name, *, timeout=90, **data):
     """Never expose upstream exceptions containing credentials or private speech."""
     try:
@@ -28,8 +38,12 @@ async def command(client, name, *, timeout=90, **data):
             return await client.send_command(name, **data)
     except asyncio.CancelledError:
         raise
+    except TimeoutError:
+        raise CommandFailure("timeout") from None
+    except OSError:
+        raise CommandFailure("connection lost") from None
     except Exception:
-        raise AlarmError("Music Assistant did not confirm the operation. Check Music Assistant and the speaker before trying playback again.") from None
+        raise CommandFailure("command failed") from None
 
 
 async def capabilities(client, queue_id):
@@ -245,8 +259,11 @@ class AlarmMusic:
         except AlarmError:
             raise AlarmError(RECOVERY_ERROR) from None
 
-    async def _persist(self, **fields):
+    async def _persist(self, *, expected_stop=None, **fields):
         async with self.manager.lock:
+            if expected_stop and (self.manager.runs.get(self.alarm["id"]) is not self.run
+                    or (self.run.get("music_attempt"), self.run["status"]) != expected_stop):
+                return False
             if self.manager.runs.get(self.alarm["id"]) is not self.run:
                 raise AlarmError("This alarm run was replaced")
             previous = dict(self.run)
@@ -257,6 +274,7 @@ class AlarmMusic:
                 self.run.clear()
                 self.run.update(previous)
                 raise
+            return True
 
     async def _replay_stopped(self, state):
         """One music-only dispatch per exact Stop; keep the occurrence and speech budget."""
@@ -303,6 +321,10 @@ class AlarmMusic:
         try:
             if not self.submitted:
                 ready = await capabilities(self.client, self.queue_id)
+                recovery = self.run.get("music_recovery_release")
+                if recovery and "guarded_snooze" not in ready["features"]:
+                    await self._persist(music_blocked=True)
+                    raise AlarmError("Music Assistant cannot verify playback after a snooze retry. Check the speaker.")
                 require_ramp(self.alarm, ready)
                 require_sleep_replay(self.alarm, ready)
                 if ready.get("ready") is not True:
@@ -328,18 +350,25 @@ class AlarmMusic:
                         self.manager.warnings[f"assistant:{self.alarm['id']}"] = str(err)
                         pipeline = None
                 self.attempt = str(uuid.uuid4())
-                if self.manager.closed or self.run["status"] != "ringing":
+                if (self.manager.closed or self.run["status"] != "ringing"
+                        or self.manager.runs.get(self.alarm["id"]) is not self.run
+                        or (recovery and self.run["date"] != dt_util.now().date().isoformat())):
                     return
                 if self.server_resolver(self.manager.hass, self.alarm["speaker"]) != self.alarm["music_server"]:
                     await self._persist(music_blocked=True)
                     raise AlarmError("The Music Assistant connection changed during message preparation; playback was not started")
-                await self._persist(music_attempt=self.attempt)
+                await self._persist(music_attempt=self.attempt, music_recovery_release=None)
                 if self.alarm.get("music_ramp_enabled"):
                     await self._persist(music_ramp_suspended=False)
                     self.manager.warnings.pop(f"volume:{self.alarm['id']}", None)
                 # Once persisted, even a timeout/cancellation is an uncertain dispatch.
+                if (self.manager.closed or self.run["status"] != "ringing"
+                        or self.manager.runs.get(self.alarm["id"]) is not self.run
+                        or self.run.get("music_attempt") != self.attempt):
+                    return
                 self.submitted = True
                 result = await command(self.client, "player_queues/alarm_start", queue_id=self.queue_id,
+                    **({"snooze_release": recovery} if recovery else {}),
                     run_id=self.attempt, track_uri=self.alarm["music_track"], message=message,
                     tts_engine=engine, language=pipeline.tts_language if pipeline else None,
                     voice=pipeline.tts_voice if pipeline else None, music_gain=self.alarm["music_gain"] / 100,
@@ -418,18 +447,62 @@ class AlarmMusic:
                 await self.stop()
 
     async def stop(self):
-        """Also allow an explicit dismissal to retry an uncertain guarded stop."""
-        try:
-            if self.client is None:
-                self.client, self.queue_id = self.resolver(self.manager.hass, self.alarm["speaker"])
-            if self.server_resolver(self.manager.hass, self.alarm["speaker"]) != self.alarm["music_server"]:
-                raise AlarmError("The Music Assistant connection changed; other playback was left alone")
-            stopped = await self.control("snooze" if self.run.get("status") == "snoozed" else "stop")
-            if not stopped["owned"] and not stopped.get("released"):
-                raise AlarmError("The music stop was not confirmed")
-            if stopped.get("restoration_failed"):
-                raise AlarmError("Previous music restoration was not confirmed")
-            await self._persist(music_attempt=None, music_queue_modes=None)
-        except Exception:
-            await self._persist(music_blocked=True,
-                error="Music Assistant could not confirm the stop. Check the speaker manually before relying on this alarm.")
+        """Retry only this snooze's idempotent release, never a generic player stop."""
+        phase = self.run["status"]
+        expected = (self.attempt, phase)
+        snooze = phase == "snoozed"
+        if not self.attempt:
+            return
+        for index, delay in enumerate((0, 1, 3) if snooze else (0,)):
+            if delay:
+                await asyncio.sleep(delay)
+            if (self.manager.runs.get(self.alarm["id"]) is not self.run
+                    or (self.run.get("music_attempt"), self.run["status"]) != expected
+                    or (index and (self.manager.closed or self.run["date"] != dt_util.now().date().isoformat()))):
+                return
+            retry = False
+            try:
+                if self.client is None or index:
+                    client, queue = self.resolver(self.manager.hass, self.alarm["speaker"])
+                    if self.queue_id is not None and self.queue_id != queue:
+                        reason = "queue changed"
+                        break
+                    self.client, self.queue_id = client, queue
+                if self.server_resolver(self.manager.hass, self.alarm["speaker"]) != self.alarm["music_server"]:
+                    reason = "server changed"
+                    break
+            except Exception:
+                reason, retry = "connection unavailable or changed", True
+            else:
+                try:
+                    stopped = await self.control("snooze" if snooze else "stop")
+                except CommandFailure as err:
+                    reason, retry = err.reason, True
+                except AlarmError:
+                    reason = "invalid response"
+                else:
+                    if stopped.get("command_pending"):
+                        reason, retry = "speaker command pending", True
+                    elif stopped.get("restoration_failed"):
+                        reason = "restoration failed"
+                    elif not stopped["owned"] and (snooze or stopped.get("released") is not True):
+                        reason = "ownership lost"
+                    elif snooze and index and stopped.get("guarded_snooze") is not True:
+                        reason = "safe re-ring unavailable"
+                    else:
+                        fields = {"music_attempt": None, "music_queue_modes": None}
+                        if snooze and (not self.run.get("music_blocked") or self.run.get("music_stop_pending")):
+                            fields.update(error="", music_stop_reason=None, music_blocked=False, music_stop_pending=False,
+                                          music_stop_recovered_from=self.run.get("music_stop_reason"),
+                                          music_recovery_release=self.attempt if index or stopped.get("paused_release") else None)
+                        await self._persist(expected_stop=expected, **fields)
+                        return
+            if not retry or index == 2 or not snooze:
+                break
+            if not self.run.get("music_blocked") or self.run.get("music_stop_pending"):
+                if not await self._persist(expected_stop=expected, music_blocked=True, music_stop_pending=True,
+                                           music_stop_reason=reason, error="Checking whether Music Assistant stopped the alarm."):
+                    return
+                self.manager.changed()
+        await self._persist(expected_stop=expected, music_blocked=True, music_stop_pending=False, music_stop_reason=reason,
+            error=f"Music Assistant could not confirm the stop ({reason}). Check the speaker manually before relying on this alarm.")

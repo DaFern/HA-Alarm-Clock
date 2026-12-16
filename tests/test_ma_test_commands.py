@@ -985,6 +985,36 @@ class MACommandTests(unittest.IsolatedAsyncioTestCase):
         self.player.state.active_source = 'Kitchen'
         return item
 
+    async def test_pause_after_lost_snooze_can_release_exact_alarm_and_wake_once(self):
+        await self.host.alarm_start('Kitchen', 'ring', 'library://track/22')
+        async def failed_stop(queue):
+            self.data.session_id = None  # MA's _handle_stop finally tears down the session.
+            raise TimeoutError
+        with patch.object(self.host, '_handle_stop', failed_stop), self.assertRaises(TimeoutError):
+            await self.host.alarm_control('Kitchen', 'ring', 'snooze')
+        self.mixer.cancel_queue('Kitchen')
+        self.queue.state = self.player.state.playback_state = State.PAUSED
+        release = await self.host.alarm_control('Kitchen', 'ring', 'snooze')
+        self.assertTrue(release['paused_release'])
+        self.assertEqual(self.queue.state, State.IDLE)
+        await self.host.alarm_start('Kitchen', 'wake', 'library://track/22', snooze_release='ring')
+        await self.host.alarm_control('Kitchen', 'wake', 'stop')
+        with self.assertRaisesRegex(ValueError, 'Playback changed'):
+            await self.host.alarm_start('Kitchen', 'duplicate', 'library://track/22', snooze_release='ring')
+
+    async def test_cached_snooze_success_cannot_overwrite_manual_takeover(self):
+        await self.host.alarm_start('Kitchen', 'ring', 'library://track/22')
+        await self.host.alarm_control('Kitchen', 'ring', 'snooze')
+        user = self.prior_music()
+        stops = self.calls.count('stop')
+        cached = await self.host.alarm_control('Kitchen', 'ring', 'snooze')
+        self.assertTrue(cached['guarded_snooze'])
+        with self.assertRaisesRegex(ValueError, 'Playback changed'):
+            await self.host.alarm_start('Kitchen', 'wake', 'library://track/22', snooze_release='ring')
+        self.assertIs(self.queue.current_item, user)
+        self.assertEqual(self.calls.count('stop'), stops)
+        self.assertEqual(self.data.items, [user])
+
     async def test_snooze_removes_only_alarm_and_resumes_interrupted_position(self):
         prior = self.prior_music()
         self.host._clear = lambda *a, **k: self.fail('An alarm must never clear the queue')

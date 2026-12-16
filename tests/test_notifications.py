@@ -144,7 +144,7 @@ class PhoneControlTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('Alarm ringing', self.controls()[-1]['message'])
 
     async def test_snoozed_phase_takes_precedence_over_old_playback_failure(self):
-        self.run.update(error='Old playback error', music_blocked=True)
+        self.run.update(error='Old playback error', music_blocked=False)
         await self.sync()
         self.assertEqual(len(self.messages()), 1)  # No screen wake for failed playback.
         await self.press(self.action('snooze'))
@@ -154,6 +154,20 @@ class PhoneControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('Playback failed', self.controls()[-1]['message'])
         self.assertEqual([row['title'] for row in self.controls()[-1]['data']['actions']],
                          ['Dismiss', 'Sleep in'])
+
+    async def test_unconfirmed_snooze_replaces_same_phone_tag_without_sensitive_error(self):
+        await self.sync()
+        tag = self.controls()[-1]['data']['tag']
+        self.run.update(status='snoozed', music_blocked=True, music_stop_pending=True)
+        await self.sync()
+        self.assertIn('Checking alarm stop', self.controls()[-1]['message'])
+        self.run.update(music_stop_pending=False, error='private details')
+        await self.sync()
+        message = self.controls()[-1]
+        self.assertEqual(message['data']['tag'], tag)
+        self.assertIn('Snooze failed', message['message'])
+        self.assertNotIn('private', message['message'])
+        self.assertNotIn('Snoozed until', message['message'])
 
     async def test_failure_change_during_token_persistence_cannot_publish_a_stale_label(self):
         original = self.phone._persist

@@ -15,6 +15,7 @@
                 "external_command_dismissal",
                 "stalled_playback_recovery",
                 "sleep_aware_replay",
+                "guarded_snooze",
             ],
             "queue_modes": {
                 "repeat_mode": repeat_mode,
@@ -69,6 +70,7 @@
         tts_engine: str = "", language: str | None = None, voice: str | None = None,
         music_gain: float = 0.25, speech_delay: int = 0, volume_level: int = 20,
         queue_modes: dict[str, Any] | None = None,
+        snooze_release: str | None = None,
     ) -> dict[str, Any]:
         """Start a selected library song, optionally with one finite delayed briefing."""
         self._check_player_permission(queue_id)
@@ -116,6 +118,19 @@
                 raise PlayerUnavailableError("Alarm player became unavailable")
             queue = self._queue_data[queue_id].queue
             prior = queue.current_item
+            if snooze_release is not None:
+                # Consume under the queue lock after all track/speech preparation.
+                # A cached release alone says nothing about *current* playback.
+                guard = mixer.snooze_guards.pop((queue_id, snooze_release), None)
+                current = (self._queue_data[queue_id].session_id,
+                           prior.queue_item_id if prior is not None else None)
+                expected_state = PlaybackState.IDLE if current == (None, None) else PlaybackState.PLAYING
+                if (guard != current or not player.state.available
+                        or queue.state != expected_state or player.state.playback_state != expected_state
+                        or player.state.active_source not in (None, queue_id)
+                        or player.state.active_group or player.state.synced_to
+                        or player.state.type == PlayerType.GROUP or len(player.state.group_members or ()) > 1):
+                    raise InvalidDataError("Playback changed after snooze; other audio was left alone")
             resume = (queue.state == PlaybackState.PLAYING
                       and player.state.playback_state == PlaybackState.PLAYING
                       and player.state.active_source in (None, queue_id)
@@ -188,6 +203,8 @@
             # A lost response must not stop the restored music or restore twice.
             return dict(mixer.alarm_releases[key])
         segment = mixer.alarm_segments.get(key)
+        if action == "snooze" and segment and segment.get("command_pending"):
+            return {"protocol": 2, "owned": False, "command_pending": True}
         if action in ("status", "restart", "recover", "replay") and segment and segment.get("command_pending") is True:
             return {"protocol": 2, "owned": False, "command_pending": True}
         if action == "replay":
@@ -201,6 +218,25 @@
             mixer.reject_run(queue_id, run_id)
         owner = mixer.owner(queue_id, run_id, data.session_id)
         current = data.queue.current_item
+        # MA tears down the session even when the player stop raises. An
+        # unchanged mixer binding is proof of the original session; a later
+        # manual Pause instead needs matching paused queue and player reports.
+        failed_session = segment.get("failed_stop_session") if segment else None
+        retained = (mixer.owner(queue_id, run_id, failed_session)
+                    if failed_session and data.session_id is None else None)
+        manual_pause = bool(segment and player
+            and (segment.get("dismiss_requested") or (failed_session and data.session_id is None))
+            and data.session_id in (None, segment.get("stop_session_id"))
+            and data.queue.state == player.state.playback_state == PlaybackState.PAUSED)
+        if (action == "snooze" and owner is None and segment and (retained or manual_pause)
+                and not segment.get("command_pending") and player and player.state.available
+                and current and current.queue_item_id == segment["item_id"]
+                and any(item.queue_item_id == segment["item_id"] for item in data.items)
+                and player.state.active_source in (None, queue_id)
+                and not player.state.active_group and not player.state.synced_to
+                and player.state.type != PlayerType.GROUP and len(player.state.group_members or ()) <= 1):
+            owner = dict(retained or segment, paused_release=manual_pause)
+            mixer.bind_owner(queue_id, data.session_id, owner)
         if (owner is None or player is None
                 or (not owner.get("preserve_queue") and len(data.items) != 1)
                 or not any(item.queue_item_id == owner["item_id"] for item in data.items)
@@ -428,7 +464,13 @@
         assert player is not None
         session_id = data.session_id
         mixer.cancel(queue_id, run_id)
-        await self._handle_stop(queue_id)
+        try:
+            await self._handle_stop(queue_id)
+        except BaseException:
+            segment = mixer.alarm_segments.get((queue_id, run_id))
+            if segment and session_id and data.session_id is None:
+                segment["failed_stop_session"] = session_id
+            raise
         if data.session_id is not None or mixer.owner(queue_id, run_id, session_id) is None:
             return {"protocol": 2, "owned": False}
         mixer.cancel_queue(queue_id)
@@ -457,6 +499,12 @@
                 await self._play_index(queue_id, prior_id, owner["resume_position"], False)
                 result.update(state="playing", restored=True)
             await self._restore_alarm_queue_modes(queue_id, owner.get("queue_modes"))
+            if not result["restored"] or (data.session_id is not None and data.queue.current_item
+                    and data.queue.current_item.queue_item_id == prior_id):
+                mixer.snooze_guards[key] = (data.session_id, prior_id) if result["restored"] else (None, None)
+                result["guarded_snooze"] = True
+                if owner.get("paused_release"):
+                    result["paused_release"] = True
         except BaseException:
             # Record uncertainty before returning/raising. Never retry a restore
             # dispatch after it may have reached the player.

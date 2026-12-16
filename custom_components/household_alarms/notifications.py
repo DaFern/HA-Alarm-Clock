@@ -154,9 +154,13 @@ class AlarmNotifications:
         snooze = can_snooze(alarm, run)
         sleep_in = alarm["allow_sleep_in"] and alarm["mode"] != "school"
         asleep = self.manager.asleep(alarm)
-        failed = run["status"] == "ringing" and bool(run.get("error") or run.get("music_blocked"))
+        def playback_failed():
+            return bool(run.get("music_blocked") or (run["status"] == "ringing" and run.get("error")))
+
+        failed = playback_failed()
+        pending = bool(run.get("music_stop_pending"))
         fingerprint = (run["started"], run["status"], run["snoozes"], run.get("escalated", False),
-                       target, alarm["name"], alarm["phone_wake_screen"], snooze, sleep_in, failed, asleep)
+                       target, alarm["name"], alarm["phone_wake_screen"], snooze, sleep_in, failed, asleep, pending)
         if self.last.get(alarm_id) == fingerprint:
             return
         token = uuid.uuid4().hex
@@ -171,7 +175,7 @@ class AlarmNotifications:
             return
         # A phase or playback-failure change must not publish stale controls/status.
         if (run["status"] != fingerprint[1] or run["snoozes"] != fingerprint[2]
-                or (run["status"] == "ringing" and bool(run.get("error") or run.get("music_blocked"))) != failed
+                or playback_failed() != failed or bool(run.get("music_stop_pending")) != pending
                 or self.manager.asleep(alarm) != asleep):
             self.dirty = True
             return
@@ -185,7 +189,9 @@ class AlarmNotifications:
                 "sticky": True, "alert_once": True, "notification_icon": "mdi:alarm", "actions": actions}
         status = "Alarm ringing" if run["status"] == "ringing" else "Snoozed until " + run["next_ring"]
         if failed:
-            status = "Playback failed"
+            status = "Playback failed" if run["status"] == "ringing" else "Snooze failed — check speaker; no re-ring"
+        if pending:
+            status = "Checking alarm stop"
         if asleep:
             status += " · Still asleep; mark yourself awake" + (" or choose Sleep in" if sleep_in else "")
         await self._send(target, {"title": "HA-AlarmClock", "message": html.escape(alarm["name"]) + " — " + status, "data": data})

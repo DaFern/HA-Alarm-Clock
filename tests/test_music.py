@@ -495,6 +495,97 @@ class ScheduledMusicTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.count('alarm_control', 'stop'), 1)
         self.assertTrue(self.run['music_blocked'])
 
+    async def test_phone_snooze_lost_reply_reconciles_once_and_rings_once(self):
+        import test_ma_test_commands as companion_tests
+        companion = companion_tests.MACommandTests()
+        await companion.asyncSetUp()
+        self.addCleanup(companion.doCleanups)
+        prior = companion.prior_music()
+        alarm_id = self.alarm['id']
+        self.alarm.update(enabled=True, calendar_rule='none', phone_enabled=True,
+                          phone_service='notify.mobile_app_phone', assistant_id='', briefing_enabled=False)
+        self.hass.states.set(self.alarm['speaker'], 'playing')
+        phone = self.manager.phone_notifications
+        phone.schedule = lambda: None
+        phone.targets = lambda hass: [{'service': self.alarm['phone_service'], 'android': True}]
+        async def send(name, **kwargs):
+            self.calls.append((name, deepcopy(kwargs)))
+            result = await getattr(companion.host, name.split('/')[-1])(**kwargs)
+            if kwargs.get('action') == 'snooze' and self.count('alarm_control', 'snooze') == 1:
+                raise TimeoutError('private URL')
+            return result
+        self.client.send_command = send
+        def session(*args):
+            return music.AlarmMusic(*args, resolver=self.resolver, server_resolver=self.server_resolver)
+        with patch.object(fixture.manager_module, 'AlarmMusic', side_effect=session):
+            self.manager._spawn(self.manager.tasks, alarm_id, self.manager._deliver(alarm_id))
+            self.task = self.manager.tasks[alarm_id]
+            await self.settle(lambda: self.count('alarm_control', 'status'))
+            await phone._sync(alarm_id)
+            controls = [data for domain, _, data, _ in self.hass.services.calls
+                        if domain == 'notify' and data.get('data', {}).get('actions')]
+            action = next(a['action'] for a in controls[-1]['data']['actions'] if a['action'].endswith(':snooze'))
+            event = types.SimpleNamespace(data={'action': action})
+            await phone.async_event(event)
+            await phone.async_event(event)
+            self.assertEqual(self.run['snoozes'], 1)
+            self.assertEqual(self.count('alarm_control', 'snooze'), 2)
+            self.assertEqual(companion.calls.count('stop'), 1)
+            self.assertIs(companion.queue.current_item, prior)
+            self.assertFalse(self.run['music_blocked'])
+            self.assertIsNone(self.run['music_attempt'])
+            self.assertTrue(self.run['music_recovery_release'])
+            self.assertEqual(self.run['error'], '')
+            wake = datetime.fromisoformat(self.run['next_ring'])
+            await self.manager._tick(wake - timedelta(seconds=1))
+            self.assertEqual(self.count('alarm_start'), 1)
+            await self.manager._tick(wake)
+            await self.manager._tick(wake)
+            self.task = self.manager.tasks[alarm_id]
+            await self.settle(lambda: self.count('alarm_start') == 2 and self.run['cycles'] == 2)
+            self.assertEqual(self.run['status'], 'ringing')
+            self.assertEqual(self.count('alarm_start'), 2)
+            await self.manager.async_action(alarm_id, 'dismiss')
+
+    async def test_lost_connection_caps_snooze_and_blocks_overdue_delivery(self):
+        self.alarm.update(enabled=True, calendar_rule='none')
+        self.run.update(music_attempt='lost', music_queue_modes=self.queue_modes)
+        self.delivery.attempt = 'lost'
+        self.client.send_command = AsyncMock(side_effect=ConnectionError('private URL'))
+        with patch.object(fixture.manager_module, 'AlarmMusic', return_value=self.delivery), \
+                patch.object(music.asyncio, 'sleep', AsyncMock()):
+            await self.manager.async_action(self.alarm['id'], 'snooze')
+        self.assertEqual(self.client.send_command.await_count, 3)
+        self.assertEqual(self.run['music_stop_reason'], 'connection lost')
+        self.assertNotIn('private', self.run['error'])
+        self.assertEqual(self.run['music_attempt'], 'lost')
+        self.assertTrue(self.run['music_blocked'])
+        await self.manager._tick(datetime.fromisoformat(self.run['next_ring']))
+        self.assertFalse(self.manager.tasks)
+
+    async def test_late_snooze_reply_cannot_unblock_replaced_attempt(self):
+        self.run.update(status='snoozed', music_attempt='old', music_blocked=True, music_stop_pending=True)
+        self.delivery.attempt = 'old'
+        async def late(*args, **kwargs):
+            self.run.update(status='dismissed', music_attempt='new')
+            return {'protocol': 2, 'owned': True}
+        self.client.send_command = late
+        await self.delivery.stop()
+        self.assertEqual(self.run['music_attempt'], 'new')
+        self.assertTrue(self.run['music_blocked'])
+
+    async def test_snooze_unowned_release_or_failed_restore_cannot_rearm(self):
+        for result, reason in [({'owned': False, 'released': True}, 'ownership lost'),
+                               ({'owned': True, 'restoration_failed': True}, 'restoration failed')]:
+            self.run.update(status='snoozed', music_attempt='old', music_stop_pending=True)
+            self.delivery.attempt = 'old'
+            self.client.send_command = AsyncMock(return_value={'protocol': 2, **result})
+            await self.delivery.stop()
+            self.assertEqual(self.run['music_stop_reason'], reason)
+            self.assertTrue(self.run['music_blocked'])
+            self.assertFalse(self.run['music_stop_pending'])
+            self.client.send_command.assert_awaited_once()
+
     async def test_uncertain_stop_keeps_persisted_identity_and_blocks_restart(self):
         await self.start()
         self.stop_error = True
