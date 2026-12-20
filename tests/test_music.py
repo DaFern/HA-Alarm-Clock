@@ -269,6 +269,70 @@ class ScheduledMusicTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args['music_gain'], .25)
         self.assertEqual(self.count('alarm_volume'), 0)
 
+    def reject_starts(self, **overrides):
+        self.hass.states.set(self.alarm['speaker'], volume_level=.2)
+
+        async def reject(name, **data):
+            result = await self.command(name, **data)
+            if name.endswith('alarm_start'):
+                return dict({'protocol': 2, 'status': 'not_started', 'released': True,
+                             'reason': 'stream_unavailable', 'idle': True,
+                             'run_id': data['run_id']}, **overrides)
+            return result
+
+        self.client.send_command = reject
+
+    async def test_two_released_failures_switch_to_repeating_chime(self):
+        self.reject_starts()
+        self.manager.async_briefing = AsyncMock(return_value='Wake up')
+        with patch.object(fixture.manager_module, 'AlarmMusic', return_value=self.delivery), \
+                patch.object(self.manager, '_play_tone', new_callable=AsyncMock) as tone, \
+                patch.object(music.asyncio, 'sleep', new_callable=AsyncMock) as delay:
+            await self.manager._deliver(self.alarm['id'])
+            await self.manager._deliver(self.alarm['id'])
+        starts = [data for name, data in self.calls if name.endswith('alarm_start')]
+        self.assertEqual(len(starts), 2)
+        self.assertNotEqual(starts[0]['run_id'], starts[1]['run_id'])
+        self.assertTrue(starts[1]['idle_only'])
+        self.manager.async_briefing.assert_awaited_once()
+        delay.assert_awaited_once_with(5)
+        self.assertEqual([call.args[1] for call in tone.await_args_list], ['chime', 'chime'])
+        self.assertEqual(self.run['cycles'], 2)
+        self.assertIsNone(self.run['music_attempt'])
+        self.assertFalse(self.count('alarm_control'))
+
+    async def test_successful_retry_monitors_new_attempt_without_chime(self):
+        self.reject_starts()
+        sleep = asyncio.sleep
+        async def resume(seconds):
+            if seconds == 5:
+                self.client.send_command = self.command
+            await sleep(0)
+        with patch.object(music.asyncio, 'sleep', resume):
+            await self.start()
+        self.assertEqual(self.count('alarm_start'), 2)
+        self.assertEqual(self.run['cycles'], 1)
+        self.assertFalse(self.run.get('music_fallback'))
+        self.assertTrue(self.count('alarm_control', 'status'))
+
+    async def test_wrong_release_id_never_authorizes_recovery(self):
+        self.reject_starts(run_id='another-run')
+        with self.assertRaises(fixture.model.AlarmError):
+            await self.delivery.play()
+        self.assertEqual(self.count('alarm_start'), 1)
+        self.assertTrue(self.run['music_blocked'])
+        self.assertFalse(self.run.get('music_fallback'))
+
+    async def test_takeover_during_retry_delay_blocks_audio(self):
+        self.reject_starts()
+        async def takeover(seconds):
+            self.hass.states.set(self.alarm['speaker'], 'playing')
+        with patch.object(music.asyncio, 'sleep', takeover), self.assertRaises(fixture.model.AlarmError):
+            await self.delivery.play()
+        self.assertEqual(self.count('alarm_start'), 1)
+        self.assertTrue(self.run['music_blocked'])
+        self.assertFalse(self.run.get('music_fallback'))
+
     async def test_scheduled_repeated_snoozes_use_fresh_segments_and_optional_messages(self):
         for repeat in (False, True):
             with self.subTest(repeat=repeat):

@@ -311,6 +311,18 @@ class AlarmMusic:
             raise AlarmError("Alarm replay after speaker Stop was not confirmed. Other playback was left alone; check the speaker.")
         return True
 
+    def check_idle(self):
+        """Guard recovery against changed routing and other playback."""
+        speaker = self.alarm["speaker"]
+        state = self.manager.hass.states.get(speaker)
+        if (self.manager.closed or self.manager.runs.get(self.alarm["id"]) is not self.run
+                or self.run["status"] != "ringing" or self.run.get("music_blocked")
+                or not state or state.state != "idle"
+                or set(state.attributes.get("group_members") or ()) - {speaker}
+                or self.server_resolver(self.manager.hass, speaker) != self.alarm["music_server"]
+                or self.resolver(self.manager.hass, speaker)[1] != self.queue_id):
+            raise AlarmError("Alarm recovery needs an idle, unchanged speaker.")
+
     async def play(self):
         self.client, self.queue_id = self.resolver(self.manager.hass, self.alarm["speaker"])
         if self.server_resolver(self.manager.hass, self.alarm["speaker"]) != self.alarm["music_server"]:
@@ -367,16 +379,45 @@ class AlarmMusic:
                         or self.run.get("music_attempt") != self.attempt):
                     return
                 self.submitted = True
-                result = await command(self.client, "player_queues/alarm_start", queue_id=self.queue_id,
-                    **({"snooze_release": recovery} if recovery else {}),
-                    run_id=self.attempt, track_uri=self.alarm["music_track"], message=message,
+                request = dict(queue_id=self.queue_id, track_uri=self.alarm["music_track"], message=message,
                     tts_engine=engine, language=pipeline.tts_language if pipeline else None,
                     voice=pipeline.tts_voice if pipeline else None, music_gain=self.alarm["music_gain"] / 100,
                     speech_delay=self.alarm["speech_delay"],
                     queue_modes=self.run["music_queue_modes"],
                     volume_level=round(volume(self.alarm, 0 if self.alarm.get("music_ramp_enabled") else self.run["cycles"], self.run.get("escalated", False)) * 100))
-                if not isinstance(result, dict) or result.get("protocol") != PROTOCOL or result.get("status") != "playing":
-                    raise AlarmError("Music Assistant did not confirm the alarm start")
+                options = {"snooze_release": recovery} if recovery else {}
+                for retry in (False, True):
+                    result = await command(self.client, "player_queues/alarm_start",
+                        run_id=self.attempt, **request, **options)
+                    if not isinstance(result, dict) or result.get("protocol") != PROTOCOL:
+                        raise AlarmError("Music Assistant did not confirm the alarm start")
+                    if result.get("status") == "playing":
+                        break
+                    if (result.get("status") != "not_started" or result.get("run_id") != self.attempt
+                            or result.get("released") is not True or result.get("idle") is not True
+                            or result.get("reason") not in ("library_missing", "library_unavailable",
+                                "item_unavailable", "source_denied", "stream_unavailable", "audio_error")):
+                        raise AlarmError("Music Assistant did not confirm the alarm start")
+                    self.check_idle()
+                    if retry:
+                        if not await self._persist(expected_stop=(self.attempt, "ringing"),
+                                music_attempt=None, music_queue_modes=None, music_fallback=True,
+                                music_failure=result["reason"], music_fallback_queue=self.queue_id, error=""):
+                            return
+                        self.submitted = False
+                        self.manager.changed()
+                        return
+                    # Keep the released ID persisted during the delay. A crash can
+                    # only reattach, never submit another unbudgeted start.
+                    await asyncio.sleep(5)
+                    self.check_idle()
+                    fresh = str(uuid.uuid4())
+                    if not await self._persist(expected_stop=(self.attempt, "ringing"),
+                            music_attempt=fresh, music_failure=result["reason"]):
+                        return
+                    self.attempt = fresh
+                    self.check_idle()
+                    options = {"idle_only": True}
                 await self._persist(error="", cycles=self.run["cycles"] + 1)
                 self.manager.changed()
             elif self.alarm.get("music_ramp_enabled") or self.alarm["bedtime_entity"]:

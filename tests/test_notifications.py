@@ -97,6 +97,18 @@ class PhoneControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(data['persistent'])
         self.assertEqual(self.messages()[-1]['message'], 'command_screen_on')
 
+    async def test_fallback_updates_existing_card_and_preserves_snooze(self):
+        await self.sync()
+        tag = self.controls()[-1]['data']['tag']
+        self.run.update(music_fallback=True)
+        await self.sync()
+        self.assertEqual(self.controls()[-1]['data']['tag'], tag)
+        self.assertIn('fallback chime', self.controls()[-1]['message'])
+        self.assertTrue(self.action('snooze'))
+        self.run.update(status='snoozed')
+        await self.sync()
+        self.assertIn('Snoozed until', self.controls()[-1]['message'])
+
     async def test_repeats_do_not_spam_push_or_screen_wake(self):
         await self.sync()
         before = len(self.messages())

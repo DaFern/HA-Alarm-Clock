@@ -159,8 +159,9 @@ class AlarmNotifications:
 
         failed = playback_failed()
         pending = bool(run.get("music_stop_pending"))
+        fallback = bool(run.get("music_fallback"))
         fingerprint = (run["started"], run["status"], run["snoozes"], run.get("escalated", False),
-                       target, alarm["name"], alarm["phone_wake_screen"], snooze, sleep_in, failed, asleep, pending)
+                       target, alarm["name"], alarm["phone_wake_screen"], snooze, sleep_in, failed, asleep, pending, fallback)
         if self.last.get(alarm_id) == fingerprint:
             return
         token = uuid.uuid4().hex
@@ -176,7 +177,7 @@ class AlarmNotifications:
         # A phase or playback-failure change must not publish stale controls/status.
         if (run["status"] != fingerprint[1] or run["snoozes"] != fingerprint[2]
                 or playback_failed() != failed or bool(run.get("music_stop_pending")) != pending
-                or self.manager.asleep(alarm) != asleep):
+                or bool(run.get("music_fallback")) != fallback or self.manager.asleep(alarm) != asleep):
             self.dirty = True
             return
         actions = [] if asleep else [{"action": f"{PREFIX}:{alarm_id}:{dismiss_token}:dismiss", "title": "Dismiss", "authenticationRequired": False}]
@@ -190,6 +191,8 @@ class AlarmNotifications:
         status = "Alarm ringing" if run["status"] == "ringing" else "Snoozed until " + run["next_ring"]
         if failed:
             status = "Playback failed" if run["status"] == "ringing" else "Snooze failed — check speaker; no re-ring"
+        if fallback and run["status"] == "ringing":
+            status = "Fallback chime failed — check speaker" if failed else "Music unavailable — fallback chime"
         if pending:
             status = "Checking alarm stop"
         if asleep:
@@ -198,7 +201,7 @@ class AlarmNotifications:
         self.shown[alarm_id] = (target, tag)
         self.last[alarm_id] = fingerprint
         self.manager.warnings.pop(f"phone:{alarm_id}", None)
-        if run["status"] == "ringing" and not failed and alarm["phone_wake_screen"]:
+        if run["status"] == "ringing" and not failed and not fallback and alarm["phone_wake_screen"]:
             android = any(item["service"] == target and item["android"] for item in self.targets(self.manager.hass))
             if android and run.get("phone_token") == token:
                 try:

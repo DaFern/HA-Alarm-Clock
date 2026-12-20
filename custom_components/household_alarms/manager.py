@@ -833,6 +833,7 @@ class AlarmManager:
         original = {}
         last_volume = None
         brief_task = None
+        music = None
         speech_warning = ""
         try:
             if self.music_tests.active:
@@ -844,9 +845,15 @@ class AlarmManager:
             if not speaker or speaker.state in ("unknown", "unavailable"):
                 raise AlarmError("Speaker is unavailable")
             if alarm["music_enabled"] and not test:
-                await AlarmMusic(self, alarm, run).play()
-                return
-            first_ring = morning_message_due(alarm, run)
+                music = AlarmMusic(self, alarm, run)
+                if not run.get("music_fallback"):
+                    await music.play()
+                if not run.get("music_fallback") or run.get("music_attempt"):
+                    return
+                music.queue_id = run["music_fallback_queue"]
+                music.check_idle()
+                alarm["tone"] = "chime"
+            first_ring = not run.get("music_fallback") and morning_message_due(alarm, run)
             wants_speech = first_ring and bool(alarm["assistant_id"] or alarm["briefing_enabled"] or alarm["tone"] == "none")
             pipeline = None
             if wants_speech:
@@ -894,6 +901,8 @@ class AlarmManager:
                 tone = "chime"
             if tone != "none" and not (briefing_test and pipeline is not None):
                 try:
+                    if music is not None and run.get("music_fallback"):
+                        music.check_idle()
                     await self._play_tone(alarm, tone)
                     self.warnings.pop(f"{alarm_id}:audio", None)
                 except asyncio.CancelledError:
@@ -942,7 +951,9 @@ class AlarmManager:
                 return
             async with self.lock:
                 if self.runs.get(alarm_id) is run:
-                    if alarm["music_enabled"]:
+                    if run.get("music_fallback"):
+                        run.update(music_blocked=True, error="Fallback chime could not be confirmed. Check the speaker.")
+                    elif alarm["music_enabled"]:
                         run["error"] = (str(err) if isinstance(err, AlarmError) else "The music alarm could not play. Check Music Assistant and the speaker.")
                         if run.get("music_blocked"):
                             run["error"] += " Automatic playback for this run is blocked; check the speaker and dismiss the alarm."
